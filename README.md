@@ -2,6 +2,8 @@
 
 A model picker for the [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) composer,
 ported from [T3 Code](https://github.com/pingdotgg/t3code)'s model selector.
+This fork of [yusufameri/dsh-t3-model-picker](https://github.com/yusufameri/dsh-t3-model-picker)
+adds per-model reasoning-effort memory and custom provider icons.
 
 ![The picker: provider rail, grouped search, favorites and jump shortcuts](assets/demo.gif)
 
@@ -41,32 +43,33 @@ Harness's model directory. Please support the original project.
   trigger is. The shift leaves the bare `Cmd`+`M` text binding alone.
 - **Unavailable models.** Providers the host does not report as routable are
   marked on their rows, on the rail tile's tooltip, and on the trigger.
-- **Reasoning effort.** A footer row opens the effort levels the current model
-  advertises. It is hidden when the model exposes none.
+- **Reasoning effort.** Choose a level in the effort footer. When you switch
+  back to that provider/model in this picker, it restores the level you chose,
+  including after a page reload. Two providers with the same model ID keep
+  separate choices. If the saved level is no longer offered, the picker uses
+  the model's current default. Where a **Default** row is offered, choosing it
+  clears the saved override. Models without effort levels have no footer.
+- **Provider icons.** Select a provider in the left rail, then use **Change
+  icon** to choose a local PNG, JPEG, or WebP (up to 2 MiB, 4 megapixels,
+  4096 px per side). Only a 64×64 thumbnail is saved; nothing is uploaded.
+  The same icon appears in the rail, search results, model rows and composer
+  trigger. **Reset** brings back the provider's initials.
+
+These preferences are local to this browser and site, like favorites. They don't
+change the global DSH default, override an existing session on page load, or
+change how the separate `/model` command picks a model.
 
 ## Install
 
-From this repository:
+Install **this fork** from GitHub (no build step):
 
 ```sh
-dsh plugin --profile web add github:yusufameri/dsh-t3-model-picker
+dsh plugin --profile web add github:WUZICANGJIE/dsh-t3-model-picker#main
 ```
 
-Or from the release tarball, which needs no build step:
-
-```sh
-dsh plugin --profile web add https://github.com/yusufameri/dsh-t3-model-picker/releases/latest/download/dsh-t3-model-picker.tgz
-```
-
-Once the package is on npm, the registry form is one word shorter:
-
-```sh
-dsh plugin --profile web add dsh-t3-model-picker
-```
-
-Any of them reconciles the profile's bundle list, so the next boot merges the
-plugin's patch and loads its client half. Removing the bundle restores the
-shipped model selector with no residue.
+The fork uses the same plugin ID as upstream and replaces it; don't install
+both side by side. The unqualified npm package is the upstream version and
+doesn't contain these fork changes.
 
 ## Screenshots
 
@@ -122,14 +125,13 @@ Four deliberate departures, all recorded in `client.js`:
 No build step: `client.js` is plain JavaScript in the format the client module
 loader takes. Edit it and reload the page.
 
-`scripts/verify-shortcuts.mjs` checks the chords against the real component. It
-mounts `client.js` in a jsdom page with React and dispatches real key events at
-the window, so a chord change is verified without the desktop app. The plugin
-has no dependencies, so the harness brings its own:
+The shortcut and preference tests mount `client.js` in jsdom with React. They
+exercise the same picker used by the composer without changing a DSH profile.
+The plugin has no runtime dependencies. To run the tests with Node 24:
 
 ```sh
-npm install --no-save react react-dom jsdom
-node scripts/verify-shortcuts.mjs
+npm install --no-save --package-lock=false react@19 react-dom@19 jsdom@29
+npm test
 ```
 
 `scripts/` also holds the recording tooling used for the assets above. It drives
@@ -147,9 +149,8 @@ crops, resizes, and assembles the GIF with `sharp`; it needs no `ffmpeg`.
 
 ## Releasing
 
-[RELEASING.md](https://github.com/yusufameri/dsh-t3-model-picker/blob/main/RELEASING.md)
-covers the npm token setup, the tag-driven release workflow, and the manual
-publish fallback.
+The [release guide](RELEASING.md) describes the upstream npm workflow, which
+is disabled for forks. Install this fork from GitHub instead.
 
 ## License
 

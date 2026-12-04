@@ -1,4 +1,8 @@
-# Releasing
+# Releasing (upstream)
+
+This fork installs from GitHub and doesn't publish the upstream npm package.
+The `publish` job is restricted to the upstream repository; the notes below
+are kept for reference.
 
 `dsh plugin --profile web add dsh-t3-model-picker` pulls from the npm registry.
 A version reaches it when a version bump merges to `main`, because the

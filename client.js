@@ -45,6 +45,16 @@ window.__ModuleLoader__.load({
     /** Favorites persistence key; the value is a JSON array of `{ provider, model }`. */
     const FAVORITES_KEY = 'dsh.t3-model-picker.favorites.v1'
 
+    const ICONS_KEY = 'dsh.t3-model-picker.provider-icons.v1'
+    const ICON_SIDE = 64
+    const ICON_INPUT_BYTES = 2 * 1024 * 1024
+    const ICON_URL_CHARS = 32 * 1024
+    // At most 512 KiB even if the storage implementation counts UTF-16 bytes.
+    const ICON_STORE_CHARS = 256 * 1024
+    const ICON_COUNT = 64
+    const ICON_ACCEPT = 'image/png,image/jpeg,image/webp'
+    const PNG_URL = 'data:image/png;base64,'
+
     /** Number of models reachable through the jump chord (Cmd/Ctrl+1..9). */
     const JUMP_COUNT = 9
 
@@ -61,6 +71,20 @@ window.__ModuleLoader__.load({
       'panel.aria': 'Model picker',
       'rail.aria': 'Providers',
       'rail.favorites': 'Favorites',
+      'icon.change': 'Change icon',
+      'icon.changeFor': 'Change icon for {name}',
+      'icon.hint': 'Choose a local PNG, JPEG, or WebP file (up to 2 MiB).',
+      'icon.reset': 'Reset',
+      'icon.resetFor': 'Restore default icon for {name}',
+      'icon.processing': 'Reading image…',
+      'icon.saved': 'Icon saved in this browser.',
+      'icon.restored': 'Default icon restored.',
+      'icon.format': 'Choose a PNG, JPEG, or WebP image.',
+      'icon.size': 'Choose a file no larger than 2 MiB.',
+      'icon.dimensions': 'Use an image up to 4096 px per side and 4 megapixels total.',
+      'icon.decode': 'Could not read this image. Try another file.',
+      'icon.limit': 'Icon storage is full. Reset another provider’s icon first.',
+      'icon.storage': 'Could not save the change in browser storage.',
       'favorite.add': 'Add to favorites',
       'favorite.remove': 'Remove from favorites',
       'empty.models': 'No models found',
@@ -70,7 +94,8 @@ window.__ModuleLoader__.load({
       'error.sessionInUse': 'This session is already in use, possibly by another running DSH instance (such as dsh web or the desktop app). Quit other running DSH instances and try again.',
       'action.retry': 'Retry',
       'effort.row': 'Effort',
-      'effort.title': 'Reasoning effort',
+      'effort.forModel': 'Effort · {model}',
+      'effort.notSaved': 'Effort applied, but this browser could not remember it.',
       'effort.providerDefault': 'Default',
       'effort.back': 'Back to models',
       'warning.groupLoad': '{name} failed to load: {message}',
@@ -88,6 +113,20 @@ window.__ModuleLoader__.load({
       'panel.aria': '模型选择器',
       'rail.aria': '提供方',
       'rail.favorites': '收藏',
+      'icon.change': '更换图标',
+      'icon.changeFor': '更换 {name} 的图标',
+      'icon.hint': '选择本地 PNG、JPEG 或 WebP 图片（最大 2 MiB）。',
+      'icon.reset': '恢复默认',
+      'icon.resetFor': '恢复 {name} 的默认图标',
+      'icon.processing': '正在读取图片…',
+      'icon.saved': '图标已保存在此浏览器。',
+      'icon.restored': '已恢复默认图标。',
+      'icon.format': '请选择 PNG、JPEG 或 WebP 图片。',
+      'icon.size': '请选择不超过 2 MiB 的文件。',
+      'icon.dimensions': '图片每边不能超过 4096 像素，总计不能超过 400 万像素。',
+      'icon.decode': '无法读取这张图片，请选择其他文件。',
+      'icon.limit': '图标存储空间已满，请先恢复其他提供方的默认图标。',
+      'icon.storage': '无法将更改保存到浏览器存储。',
       'favorite.add': '添加收藏',
       'favorite.remove': '取消收藏',
       'empty.models': '没有匹配的模型',
@@ -97,7 +136,8 @@ window.__ModuleLoader__.load({
       'error.sessionInUse': '当前会话已被占用，可能是其他正在运行的 DSH 导致的（如其他 dsh web、桌面端），请退出其他正在运行的 DSH 后重试。',
       'action.retry': '重试',
       'effort.row': '推理等级',
-      'effort.title': '推理等级',
+      'effort.forModel': '推理等级 · {model}',
+      'effort.notSaved': '推理等级已应用，但未能保存在此浏览器中。',
       'effort.providerDefault': '默认',
       'effort.back': '返回模型列表',
       'warning.groupLoad': '{name} 加载失败：{message}',
@@ -268,6 +308,40 @@ window.__ModuleLoader__.load({
       return target
     }
 
+    // ------------------------------------------------------- reasoning effort
+
+    // One origin-local key per exact pair: other sessions/tabs can choose a
+    // different model without overwriting this preference. Never key on labels.
+    function effortKey(provider, model) {
+      return `dsh.t3-model-picker.effort.v1:${JSON.stringify([provider, model])}`
+    }
+
+    function effortForSwitch(provider, model) {
+      const { reasoning } = model
+      if (reasoning === undefined) return undefined
+      try {
+        const saved = window.localStorage.getItem(effortKey(provider, model.id))
+        if (saved !== null && reasoning.efforts.some(level => level.id === saved)) return saved
+      } catch (error) {
+        console.warn('[t3-model-picker] effort was not readable:', error)
+      }
+      return reasoning.defaultEffort
+    }
+
+    function rememberEffort({ provider, model, reasoningEffort }) {
+      try {
+        const key = effortKey(provider, model)
+        if (reasoningEffort === undefined) window.localStorage.removeItem(key)
+        else window.localStorage.setItem(key, reasoningEffort)
+        return true
+      } catch (error) {
+        // Browser preferences are optional; never turn an accepted host
+        // selection into a failed action when storage is disabled or full.
+        console.warn('[t3-model-picker] effort was not persisted:', error)
+        return false
+      }
+    }
+
     // ------------------------------------------------------------- favorites
 
     function readFavorites() {
@@ -312,6 +386,132 @@ window.__ModuleLoader__.load({
             console.warn('[t3-model-picker] favorites were not persisted:', error)
           }
           for (const listener of [...listeners]) listener()
+        },
+      }
+    }
+
+    // --------------------------------------------------------- provider icons
+
+    class IconError extends Error {}
+
+    // Check the raster header before handing user bytes to a decoder. A small
+    // compressed file can otherwise request a very large decoded bitmap.
+    function rasterHeader(bytes) {
+      const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      const end = bytes.length
+      if (end < 24) return null
+      if (v.getUint32(0) === 0x89504e47 && v.getUint32(4) === 0x0d0a1a0a
+        && v.getUint32(8) === 13 && v.getUint32(12) === 0x49484452) { // PNG, IHDR
+        return { type: 'image/png', w: v.getUint32(16), h: v.getUint32(20) }
+      }
+      if (v.getUint16(0) === 0xffd8) { // JPEG: skip length-delimited segments to the frame header.
+        let p = 2
+        while (p + 4 <= end && bytes[p] === 0xff) {
+          while (p < end && bytes[p] === 0xff) p++
+          const marker = bytes[p++]
+          if (marker === 0xda || marker === 0xd9 || p + 2 > end) return null
+          const size = v.getUint16(p)
+          if (size < 2 || size > end - p) return null
+          if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+            return size < 8 ? null : { type: 'image/jpeg', w: v.getUint16(p + 5), h: v.getUint16(p + 3) }
+          }
+          p += size
+        }
+      }
+      if (v.getUint32(0) === 0x52494646 && v.getUint32(8) === 0x57454250) { // RIFF, WEBP
+        const kind = v.getUint32(12)
+        if (kind === 0x56503858 && end >= 30) { // VP8X canvas, two little-endian 24-bit fields
+          const u24 = p => bytes[p] | (bytes[p + 1] << 8) | (bytes[p + 2] << 16)
+          return { type: 'image/webp', w: 1 + u24(24), h: 1 + u24(27) }
+        }
+        if (kind === 0x5650384c && end >= 25 && bytes[20] === 0x2f) { // VP8L
+          const size = v.getUint32(21, true)
+          return { type: 'image/webp', w: 1 + (size & 0x3fff), h: 1 + ((size >>> 14) & 0x3fff) }
+        }
+        if (kind === 0x56503820 && end >= 30 && bytes[23] === 0x9d && v.getUint16(24) === 0x012a) { // VP8
+          return { type: 'image/webp', w: v.getUint16(26, true) & 0x3fff, h: v.getUint16(28, true) & 0x3fff }
+        }
+      }
+      return null
+    }
+
+    function checkIconDimensions(w, h) {
+      if (!(w > 0 && h > 0 && w <= 4096 && h <= 4096 && w * h <= 4_000_000)) {
+        throw new IconError('icon.dimensions')
+      }
+    }
+
+    // Never give <img> an arbitrary src from storage, not even an arbitrary
+    // data: URL. Only the small, square PNG representation we produce belongs here.
+    function isStoredIcon(url) {
+      if (typeof url !== 'string' || url.length > ICON_URL_CHARS || !url.startsWith(PNG_URL)) return false
+      const encoded = url.slice(PNG_URL.length)
+      if (encoded.length < 60 || encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/u.test(encoded)) return false
+      const bytes = Uint8Array.from(window.atob(encoded.slice(0, 32)), c => c.charCodeAt(0))
+      const header = rasterHeader(bytes)
+      return header?.type === 'image/png' && header.w === ICON_SIDE && header.h === ICON_SIDE
+    }
+
+    async function makeProviderIcon(file) {
+      if (file.size > ICON_INPUT_BYTES) throw new IconError('icon.size')
+      if (file.type && !ICON_ACCEPT.split(',').includes(file.type)) throw new IconError('icon.format')
+      const bytes = new Uint8Array(await file.arrayBuffer())
+      const header = rasterHeader(bytes)
+      if (!header || (file.type && file.type !== header.type)) throw new IconError('icon.format')
+      checkIconDimensions(header.w, header.h)
+      // No FileReader URL, object URL, DOM image or network request for input.
+      // Re-encoding rendered pixels also discards metadata and animation.
+      const bitmap = await window.createImageBitmap(new Blob([bytes], { type: header.type }))
+      try {
+        checkIconDimensions(bitmap.width, bitmap.height)
+        const canvas = document.createElement('canvas')
+        canvas.width = canvas.height = ICON_SIDE
+        const context = canvas.getContext('2d')
+        const scale = ICON_SIDE / Math.max(bitmap.width, bitmap.height)
+        const w = Math.max(1, Math.round(bitmap.width * scale))
+        const h = Math.max(1, Math.round(bitmap.height * scale))
+        context.drawImage(bitmap, Math.floor((ICON_SIDE - w) / 2), Math.floor((ICON_SIDE - h) / 2), w, h)
+        const url = canvas.toDataURL('image/png')
+        if (!isStoredIcon(url)) throw new IconError('icon.decode')
+        return url
+      } finally { bitmap.close() }
+    }
+
+    function parseProviderIcons(raw) {
+      const icons = new Map()
+      if (!raw || raw.length > ICON_STORE_CHARS) return icons
+      let entries
+      try { entries = JSON.parse(raw) } catch { return icons }
+      if (!Array.isArray(entries) || entries.length > ICON_COUNT) return icons
+      for (const pair of entries) {
+        if (Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && isStoredIcon(pair[1])) {
+          icons.set(pair[0], pair[1])
+        }
+      }
+      return icons
+    }
+
+    function createProviderIconStore() {
+      const read = () => parseProviderIcons(window.localStorage.getItem(ICONS_KEY))
+      let value = new Map()
+      try { value = read() } catch { /* Storage may be unavailable. Keep the initials. */ }
+      const listeners = new Set()
+      const publish = next => { value = next; for (const listener of listeners) listener() }
+      return {
+        getSnapshot: () => value,
+        subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
+        refresh() { try { publish(read()) } catch { /* Keep the last readable snapshot. */ } },
+        set(provider, url) {
+          try {
+            const next = read() // Preserve icons changed in another tab since we mounted.
+            if (url === null) next.delete(provider)
+            else next.set(provider, url)
+            const raw = JSON.stringify([...next])
+            if (raw.length > ICON_STORE_CHARS || next.size > ICON_COUNT) throw new IconError('icon.limit')
+            if (next.size === 0) window.localStorage.removeItem(ICONS_KEY)
+            else window.localStorage.setItem(ICONS_KEY, raw)
+            publish(next) // A quota/permission error must not change the on-screen icon.
+          } catch (error) { throw error instanceof IconError ? error : new IconError('icon.storage') }
         },
       }
     }
@@ -447,13 +647,76 @@ window.__ModuleLoader__.load({
       return ACCENTS[hash % ACCENTS.length]
     }
 
-    function ProviderGlyph(props) {
-      const { providerId, name, className } = props
+    function ProviderGlyph({ providerId, name, className, image }) {
+      const [broken, setBroken] = useState(null)
       return h('span', {
         className,
         'data-t3mp-glyph': providerId,
+        'aria-hidden': true,
         style: { '--t3mp-accent': accentOf(providerId) },
-      }, initialsOf(name))
+      }, image && image !== broken
+        ? h('img', { src: image, alt: '', draggable: false, onError: () => { setBroken(image) } })
+        : initialsOf(name))
+    }
+
+    // Keyed by provider: a late decode after changing panes or closing the
+    // picker must not change any provider or return focus to a stale button.
+    function ProviderIconEditor({ provider, custom, store, choosing, t }) {
+      const changeRef = useRef(null)
+      const fileRef = useRef(null)
+      const revision = useRef(0)
+      const [notice, setNotice] = useState(null)
+      useLayoutEffect(() => () => { revision.current++; choosing.current = false }, [choosing])
+      const focusChange = () => { changeRef.current?.focus({ preventScroll: true }) }
+      const showError = error => setNotice({ error: true, key: error instanceof IconError ? error.message : 'icon.decode' })
+      const onFile = async (event) => {
+        choosing.current = false
+        const file = event.currentTarget.files?.[0]
+        event.currentTarget.value = '' // Allow choosing the same file after a failure.
+        focusChange()
+        if (!file) return
+        const token = ++revision.current
+        setNotice({ key: 'icon.processing' })
+        try {
+          const image = await makeProviderIcon(file)
+          if (revision.current !== token) return
+          store.set(provider.id, image)
+          setNotice({ key: 'icon.saved' })
+        } catch (error) { if (revision.current === token) showError(error) }
+      }
+      return h('div', { className: 't3mp-icon-editor' },
+        h('div', { className: 't3mp-icon-actions' },
+          h('span', { className: 't3mp-icon-provider', title: provider.name }, provider.name),
+          h('button', {
+            ref: changeRef, type: 'button', 'data-t3mp-icon-change': '',
+            'aria-label': t('icon.changeFor', { name: provider.name }), title: t('icon.hint'),
+            onClick: () => {
+              focusChange()
+              choosing.current = true
+              fileRef.current.click()
+            },
+          }, t('icon.change')),
+          h('input', {
+            ref: fileRef, type: 'file', hidden: true, accept: ICON_ACCEPT, 'data-t3mp-icon-file': '',
+            // React's bubbling onCancel is not delegated for file inputs.
+            onChange: onFile, onCancelCapture: () => { choosing.current = false; focusChange() },
+          }),
+          custom ? h('button', {
+            type: 'button', 'data-t3mp-icon-reset': '',
+            'aria-label': t('icon.resetFor', { name: provider.name }),
+            onClick: () => {
+              revision.current++
+              focusChange() // Reset itself disappears on success.
+              try { store.set(provider.id, null); setNotice({ key: 'icon.restored' }) }
+              catch (error) { showError(error) }
+            },
+          }, t('icon.reset')) : null,
+        ),
+        notice ? h('div', {
+          className: notice.error ? 't3mp-icon-feedback t3mp-icon-error' : 't3mp-icon-feedback',
+          'data-t3mp-icon-status': '', role: notice.error ? 'alert' : 'status',
+        }, t(notice.key)) : null,
+      )
     }
 
     // ------------------------------------------------------------------ store
@@ -470,6 +733,9 @@ window.__ModuleLoader__.load({
     const PANEL_WIDTH = 360
     const PANEL_MAX_HEIGHT = 346
     const PANEL_MARGIN = 12
+    // Provider IDs are strings, including legitimate 'favorites' and 'effort' routes.
+    const FAVORITES_PANE = Symbol('favorites')
+    const EFFORT_PANE = Symbol('effort')
 
     /**
      * The composer's model seat: trigger plus, while open, the T3-shaped card.
@@ -477,14 +743,16 @@ window.__ModuleLoader__.load({
      * @returns the seated control.
      */
     function ModelPicker({
-      locked, available, directory, load, select, favorites, routable, t,
+      locked, available, directory, load, select, favorites, providerIcons, routable, t,
     }) {
+      const iconMap = useSnapshot(providerIcons)
+      const choosingIcon = useRef(false)
       const state = useSnapshot(directory)
       const catalog = useSnapshot(routable)
       const favoriteList = useSnapshot(favorites)
 
       const [open, setOpen] = useState(false)
-      const [pane, setPane] = useState('favorites')
+      const [pane, setPane] = useState(FAVORITES_PANE)
       const [query, setQuery] = useState('')
       const [highlight, setHighlight] = useState(0)
       const [menuPos, setMenuPos] = useState(null)
@@ -579,7 +847,7 @@ window.__ModuleLoader__.load({
           }
           return { grouped: true, sections, rows: scored.map(entry => entry.row) }
         }
-        if (pane === 'favorites') {
+        if (pane === FAVORITES_PANE) {
           const rows = allRows
             .filter(row => row.favorite)
             .sort((left, right) => (left.groupIndex - right.groupIndex) || (left.modelIndex - right.modelIndex))
@@ -601,8 +869,8 @@ window.__ModuleLoader__.load({
         ]
       }, [reasoning, t])
 
-      const showEffortRow = reasoning !== undefined && pane !== 'effort'
-      const effortPane = pane === 'effort'
+      const showEffortRow = reasoning !== undefined && pane !== EFFORT_PANE
+      const effortPane = pane === EFFORT_PANE
 
       /** Flattened display order: what the keyboard and the jump chords index into. */
       const visibleRows = useMemo(() => (effortPane
@@ -626,6 +894,7 @@ window.__ModuleLoader__.load({
         ? t('trigger.loading')
         : currentRow?.model.name
           ?? (current === null ? t('trigger.fallback') : `${current.provider}/${current.model}`)
+      const effortContext = currentRow && t('effort.forModel', { model: `${currentRow.providerName} / ${modelLabel}` })
       const triggerLabel = effortLabel === undefined ? modelLabel : `${modelLabel} · ${effortLabel}`
       const triggerAria = waiting
         ? t('trigger.loading')
@@ -644,15 +913,16 @@ window.__ModuleLoader__.load({
 
       const close = useCallback((restoreFocus) => {
         setOpen(false)
-        setPane('favorites')
+        setPane(FAVORITES_PANE)
         setQuery('')
         setHighlight(0)
         if (restoreFocus === true) queueMicrotask(() => { triggerRef.current?.focus() })
       }, [])
 
       const show = useCallback(() => {
+        setToast(null)
         triggerRef.current?.focus()
-        setPane(favoriteList.length > 0 ? 'favorites' : (current?.provider ?? 'favorites'))
+        setPane(favoriteList.length > 0 ? FAVORITES_PANE : (current?.provider ?? FAVORITES_PANE))
         setQuery('')
         setHighlight(0)
         setOpen(true)
@@ -666,23 +936,25 @@ window.__ModuleLoader__.load({
         else show()
       }, [close, open, show])
 
-      const submit = useCallback((selection) => {
+      const submit = useCallback(async (selection, onAccepted) => {
         lastActionRef.current = 'select'
         triggerRef.current?.focus()
-        void select(selection).then((result) => {
+        let text
+        try {
+          const result = await select(selection)
           if (result === undefined) return
           if (result.ok) {
+            onAccepted?.(selection)
             close(true)
             return
           }
-          toastSeq.current += 1
-          setToast({
-            seq: toastSeq.current,
-            text: result.error.code === 'session/writer-held'
-              ? t('error.sessionInUse')
-              : t('error.action', { message: `${result.error.code}: ${result.error.message}` }),
-          })
-        })
+          text = result.error.code === 'session/writer-held'
+            ? t('error.sessionInUse')
+            : t('error.action', { message: `${result.error.code}: ${result.error.message}` })
+        } catch (error) {
+          text = t('error.action', { message: error?.message ?? String(error) })
+        }
+        setToast({ seq: ++toastSeq.current, text })
       }, [close, select, t])
 
       const chooseModel = useCallback((row) => {
@@ -690,27 +962,35 @@ window.__ModuleLoader__.load({
           close(true)
           return
         }
-        submit({
+        const effort = effortForSwitch(row.provider, row.model)
+        void submit({
           provider: row.provider,
           model: row.model.id,
-          ...row.model.reasoning?.defaultEffort === undefined
-            ? {}
-            : { reasoningEffort: row.model.reasoning.defaultEffort },
+          ...effort === undefined ? {} : { reasoningEffort: effort },
         })
       }, [close, current, submit])
 
+      const saveAcceptedEffort = useCallback(selection => {
+        if (!rememberEffort(selection)) {
+          setToast({ seq: ++toastSeq.current, text: t('effort.notSaved') })
+        }
+      }, [t])
+
       const chooseEffort = useCallback((effort) => {
         if (current === null) return
-        if (effectiveEffort === effort) {
-          close(true)
-          return
-        }
-        submit({
+        const selection = {
           provider: current.provider,
           model: current.model,
           ...effort === undefined ? {} : { reasoningEffort: effort },
-        })
-      }, [close, current, effectiveEffort, submit])
+        }
+        if (effectiveEffort === effort) {
+          // An explicit click on the already-active level is a preference too.
+          saveAcceptedEffort(selection)
+          close(true)
+          return
+        }
+        void submit(selection, saveAcceptedEffort)
+      }, [close, current, effectiveEffort, saveAcceptedEffort, submit])
 
       const activate = useCallback((entry) => {
         if (entry === undefined) return
@@ -822,7 +1102,7 @@ window.__ModuleLoader__.load({
         if (event.key === 'Escape') {
           event.preventDefault()
           if (effortPane) {
-            setPane('favorites')
+            setPane(FAVORITES_PANE)
             return
           }
           close(true)
@@ -852,6 +1132,8 @@ window.__ModuleLoader__.load({
       }
 
       const onPanelBlur = (event) => {
+        // The native file dialog may temporarily take focus outside the page.
+        if (event.relatedTarget === null && choosingIcon.current) return
         if (event.relatedTarget instanceof Node && (
           rootRef.current?.contains(event.relatedTarget) === true
           || panelRef.current?.contains(event.relatedTarget) === true
@@ -920,7 +1202,7 @@ window.__ModuleLoader__.load({
               row.unavailable ? h('span', { className: 't3mp-badge' }, t('badge.unavailable')) : null,
             ),
             h('span', { className: 't3mp-row-footer' },
-              h(ProviderGlyph, { providerId: row.provider, name: row.providerName, className: 't3mp-row-glyph' }),
+              h(ProviderGlyph, { providerId: row.provider, name: row.providerName, image: iconMap.get(row.provider), className: 't3mp-row-glyph' }),
               h('span', { className: 't3mp-row-provider' }, row.providerName),
             ),
           ),
@@ -978,7 +1260,7 @@ window.__ModuleLoader__.load({
 
       const renderSection = (section) => h('div', { className: 't3mp-section', key: section.id },
         h('div', { className: 't3mp-section-head' },
-          h(ProviderGlyph, { providerId: section.id, name: section.name, className: 't3mp-section-glyph' }),
+          h(ProviderGlyph, { providerId: section.id, name: section.name, image: iconMap.get(section.id), className: 't3mp-section-glyph' }),
           h('span', { className: 't3mp-section-name' }, section.name),
           section.unavailable ? h('span', { className: 't3mp-badge' }, t('badge.unavailable')) : null,
         ),
@@ -1005,12 +1287,12 @@ window.__ModuleLoader__.load({
           h('button', {
             type: 'button',
             'data-t3mp-rail': 'favorites',
-            className: pane === 'favorites' ? 't3mp-rail-button t3mp-rail-on' : 't3mp-rail-button',
-            'aria-pressed': pane === 'favorites',
+            className: pane === FAVORITES_PANE ? 't3mp-rail-button t3mp-rail-on' : 't3mp-rail-button',
+            'aria-pressed': pane === FAVORITES_PANE,
             'aria-label': t('rail.favorites'),
             title: t('rail.favorites'),
             onMouseDown: (event) => { event.preventDefault() },
-            onClick: () => { railSelect('favorites') },
+            onClick: () => { railSelect(FAVORITES_PANE) },
           }, h(StarIcon, { filled: true, className: 't3mp-rail-icon' })),
           h('div', { className: 't3mp-rail-divider' }),
           providers.map(provider => h('button', {
@@ -1025,7 +1307,7 @@ window.__ModuleLoader__.load({
               : provider.name,
             onMouseDown: (event) => { event.preventDefault() },
             onClick: () => { railSelect(provider.id) },
-          }, h(ProviderGlyph, { providerId: provider.id, name: provider.name, className: 't3mp-rail-glyph' }))),
+          }, h(ProviderGlyph, { providerId: provider.id, name: provider.name, image: iconMap.get(provider.id), className: 't3mp-rail-glyph' }))),
         ),
       )
 
@@ -1055,9 +1337,9 @@ window.__ModuleLoader__.load({
             type: 'button',
             className: 't3mp-back',
             onMouseDown: (event) => { event.preventDefault() },
-            onClick: () => { setPane('favorites') },
+            onClick: () => { setPane(FAVORITES_PANE) },
           }, h(ChevronRightIcon, { className: 't3mp-back-icon' }), t('effort.back')),
-          h('span', { className: 't3mp-pane-title' }, t('effort.title')),
+          h('span', { className: 't3mp-pane-title', title: effortContext }, effortContext ?? t('effort.row')),
         ))
       } else {
         if (state.status === 'loading') {
@@ -1080,15 +1362,19 @@ window.__ModuleLoader__.load({
       const effortRow = showEffortRow && h('button', {
         type: 'button',
         className: 't3mp-effort-row',
+        title: effortContext,
         disabled: current === null,
         onMouseDown: (event) => { event.preventDefault() },
-        onClick: () => { setPane('effort') },
+        onClick: () => { setPane(EFFORT_PANE) },
       },
-        h('span', { className: 't3mp-effort-label' }, t('effort.row')),
+        h('span', { className: 't3mp-effort-label' },
+          typeof pane === 'string' && pane !== current?.provider ? effortContext : t('effort.row')),
         h('span', { className: 't3mp-effort-value' }, effortLabel ?? ''),
         h(ChevronRightIcon, { className: 't3mp-effort-chevron' }),
       )
 
+      const iconProvider = !searching && !effortPane && pane !== FAVORITES_PANE
+        ? providers.find(provider => provider.id === pane) : null
       const panel = h('div', {
         ref: panelRef,
         className: 't3mp-panel',
@@ -1101,6 +1387,10 @@ window.__ModuleLoader__.load({
         rail,
         h('div', { className: rail === null ? 't3mp-main t3mp-main-full' : 't3mp-main' },
           header,
+          iconProvider ? h(ProviderIconEditor, {
+            key: iconProvider.id, provider: iconProvider, custom: iconMap.has(iconProvider.id),
+            store: providerIcons, choosing: choosingIcon, t,
+          }) : null,
           statusNodes,
           h('div', { className: 't3mp-list scrollable' }, resultNodes),
           empty ? h('div', { className: 't3mp-empty' }, t('empty.models')) : null,
@@ -1128,7 +1418,7 @@ window.__ModuleLoader__.load({
           onClick: toggle,
         },
           current !== null
-            ? h(ProviderGlyph, { providerId: current.provider, name: currentRow?.providerName ?? current.provider, className: 't3mp-trigger-glyph' })
+            ? h(ProviderGlyph, { providerId: current.provider, name: currentRow?.providerName ?? current.provider, image: iconMap.get(current.provider), className: 't3mp-trigger-glyph' })
             : h(ChevronDownIcon, { className: 't3mp-trigger-fallback' }),
           h('span', { className: 't3mp-trigger-label' }, modelLabel),
           triggerUnavailable
@@ -1220,6 +1510,19 @@ window.__ModuleLoader__.load({
 }
 .t3mp-search-input::placeholder { color: var(--dsw-alias-label-caption); }
 
+.t3mp-icon-editor { flex: 0 0 auto; padding: 4px 10px 0; font-size: 12px; }
+.t3mp-icon-actions { display: flex; align-items: center; gap: 6px; }
+.t3mp-icon-provider { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--dsw-alias-label-secondary); }
+.t3mp-icon-actions button {
+  flex: 0 0 auto; border: 0; border-radius: 4px; background: transparent; color: var(--dsw-alias-link);
+  font: inherit; padding: 3px 4px; cursor: pointer;
+}
+.t3mp-icon-actions button:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.t3mp-icon-actions button:focus-visible { outline: 2px solid var(--dsw-alias-border-l3); }
+.t3mp-icon-feedback { padding: 2px 0; color: var(--dsw-alias-label-secondary); }
+.t3mp-icon-error { color: var(--dsw-alias-state-error-primary); }
+[data-t3mp-glyph] > img { width: 100%; height: 100%; object-fit: contain; border-radius: inherit; }
+
 .t3mp-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 6px 2px 6px 8px; }
 .t3mp-status, .t3mp-empty { padding: 12px 12px; color: var(--dsw-alias-label-caption); font-size: 12px; }
 .t3mp-error, .t3mp-warning {
@@ -1280,7 +1583,7 @@ window.__ModuleLoader__.load({
 }
 .t3mp-effort-row:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-specific-menu) 88%, var(--dsw-alias-label-primary)); }
 .t3mp-effort-row:disabled { opacity: 0.5; cursor: default; }
-.t3mp-effort-label { flex: 0 0 auto; color: var(--dsw-alias-label-caption); }
+.t3mp-effort-label { flex: 0 1 auto; max-width: 70%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-caption); }
 .t3mp-effort-value { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-primary); }
 .t3mp-effort-chevron { flex: 0 0 auto; color: var(--dsw-alias-label-caption); }
 
@@ -1290,7 +1593,7 @@ window.__ModuleLoader__.load({
   color: var(--dsw-alias-link); font-family: inherit; font-size: 12px; cursor: pointer; padding: 0;
 }
 .t3mp-back-icon { transform: rotate(180deg); }
-.t3mp-pane-title { font-size: 11px; font-weight: 600; color: var(--dsw-alias-label-caption); }
+.t3mp-pane-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; font-weight: 600; color: var(--dsw-alias-label-caption); }
 
 .t3mp-trigger-glyph, .t3mp-rail-glyph, .t3mp-row-glyph, .t3mp-section-glyph {
   display: inline-flex; align-items: center; justify-content: center;
@@ -1336,6 +1639,12 @@ window.__ModuleLoader__.load({
       }, 't3-model-picker: styles')
 
       const favorites = createFavoritesStore()
+      const providerIcons = createProviderIconStore()
+      ctx.effect(() => {
+        const refreshIcons = event => { if (event.key === ICONS_KEY || event.key === null) providerIcons.refresh() }
+        window.addEventListener('storage', refreshIcons)
+        return () => { window.removeEventListener('storage', refreshIcons) }
+      }, 't3-model-picker: provider icons')
       const routable = createRoutableStore(ctx.remote)
 
       const refresh = () => { void routable.load() }
@@ -1381,6 +1690,7 @@ window.__ModuleLoader__.load({
               ? directory.select(selection)
               : Promise.resolve(undefined),
             favorites,
+            providerIcons,
             routable,
           }
         },

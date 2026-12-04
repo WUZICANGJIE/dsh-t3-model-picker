@@ -18,6 +18,8 @@ permissions:
 
 jobs:
   publish:
+    # A fork keeps the DSH plugin id for compatibility, not the upstream npm release rights.
+    if: github.repository == 'yusufameri/dsh-t3-model-picker'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

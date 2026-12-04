@@ -1,0 +1,410 @@
+/**
+ * Run with the workspace test copies of React, ReactDOM and jsdom:
+ *   node scripts/verify-shortcuts.mjs
+ *   node --test scripts/verify-preferences.mjs
+ * Each test drives the registered picker through its DOM; assertions observe
+ * what the Host is asked to select or what glyphs show.
+ * Reloads retain localStorage, without knowing any of the plugin's keys/schema.
+ * jsdom has no native file picker, bitmap decoder, canvas rasterizer or layout;
+ * those boundaries, pixel fidelity and browser focus need a real-browser check.
+ */
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { boot, createDirectory } from './verify-shortcuts.mjs'
+
+const A = { provider: 'Relay', model: 'shared' }
+const B = { provider: 'relay', model: 'shared' }
+const TWIN = { provider: 'Relay', model: 'SHARED' }
+const AUTO = { provider: 'Relay', model: 'auto' }
+const PLAIN = { provider: 'Relay', model: 'plain' }
+const efforts = ['low', 'medium', 'high'].map(id => ({ id, name: id[0].toUpperCase() + id.slice(1) }))
+const reasoning = { defaultEffort: 'medium', efforts }
+// Deliberately identical provider/model labels and near-identical IDs: neither
+// a slugified route nor a display name uniquely identifies a preference.
+const groups = [
+  { id: A.provider, name: 'Relay', models: [
+    { id: A.model, name: 'Twin model', reasoning },
+    { id: TWIN.model, name: 'Twin model', reasoning },
+    { id: AUTO.model, name: 'Auto model', reasoning: { efforts } },
+    { id: PLAIN.model, name: 'Plain model' },
+  ] },
+  { id: B.provider, name: 'Relay', models: [{ id: B.model, name: 'Twin model', reasoning }] },
+]
+
+// Only the host directory is simulated. Tests control its catalog / current
+// selection (as another seat or /model would) and the next RPC's actual result.
+function host(current = A) {
+  const calls = []
+  const replies = []
+  const directory = createDirectory({
+    groups: structuredClone(groups), current: { ...current },
+    onSelect: async selection => {
+      calls.push({ ...selection })
+      return replies.length ? replies.shift()() : { ok: true }
+    },
+  })
+  return { directory, calls, next: fn => replies.push(fn) }
+}
+
+async function mount(t, hosts, storage) {
+  const page = await boot({ directoryFor: id => hosts.get(id).directory, storage })
+  let disposed = false
+  const dispose = async () => {
+    if (disposed) return
+    disposed = true
+    try { await page.unmount() } finally { page.dispose() }
+  }
+  t.after(dispose)
+  await page.render(hosts.size)
+  const doc = page.window.document
+  const trigger = index => page.triggers()[index]
+  const open = async (index = 0) => {
+    if (trigger(index).getAttribute('aria-expanded') !== 'true') await page.click(trigger(index))
+    assert.equal(trigger(index).getAttribute('aria-expanded'), 'true', 'picker opened')
+  }
+  const rail = id => [...doc.querySelectorAll('button[data-t3mp-rail]')].find(b => b.dataset.t3mpRail === id)
+  const rows = name => [...doc.querySelectorAll('[role="menuitemradio"]')]
+    .filter(row => row.querySelector('.t3mp-row-name')?.textContent === name)
+  const model = async (route, index = 0) => {
+    await open(index)
+    assert.ok(rail(route.provider), `provider on rail: ${route.provider}`)
+    await page.click(rail(route.provider))
+    const directory = hosts.get(`session-${index + 1}`).directory
+    const group = directory.store.getSnapshot().groups.find(g => g.id === route.provider)
+    const target = group.models.find(m => m.id === route.model)
+    // The twin labels really are identical; choose by their known fixture order
+    // inside the displayed provider instead of teaching the plugin a test ID.
+    const nth = group.models.filter(m => m.name === target.name).indexOf(target)
+    const button = rows(target.name)[nth]
+    assert.ok(button && !button.disabled, `selectable model: ${route.provider}/${route.model}`)
+    await page.click(button)
+  }
+  const effort = async (label, index = 0) => {
+    await open(index)
+    const footer = doc.querySelector('.t3mp-effort-row')
+    assert.ok(footer && !footer.disabled, 'effort button available')
+    await page.click(footer)
+    const [button] = rows(label)
+    assert.ok(button && !button.disabled, `selectable effort: ${label}`)
+    await page.click(button)
+  }
+  const expectSwitch = async (route, expected, index = 0) => {
+    const { calls } = hosts.get(`session-${index + 1}`)
+    const before = calls.length
+    await model(route, index)
+    assert.equal(calls.length, before + 1, 'switch sent exactly one selection')
+    const { provider, model: id, reasoningEffort } = calls.at(-1)
+    assert.deepEqual({ provider, model: id, reasoningEffort }, { ...route, reasoningEffort: expected })
+  }
+  const reload = async () => {
+    const storage = Object.entries(page.window.localStorage)
+    await dispose()
+    return mount(t, hosts, storage)
+  }
+  return { ...page, doc, open, rail, model, effort, expectSwitch, reload }
+}
+
+const sessions = (...hosts) => new Map(hosts.map((value, i) => [`session-${i + 1}`, value]))
+const refused = () => ({ ok: false, error: { code: 'session/writer-held', message: 'session busy' } })
+
+test('only a successful manual choice becomes visible to another session; persists across remount and reload', async t => {
+  const first = host(A), second = host(PLAIN)
+  let ui = await mount(t, sessions(first, second))
+  const { promise, resolve } = Promise.withResolvers()
+  first.next(() => promise)
+  await ui.effort('High')
+  assert.deepEqual(first.calls, [{ ...A, reasoningEffort: 'high' }], 'a genuine manual request is pending')
+  // A second seat can switch independently before the first RPC settles.
+  if (ui.triggers()[0].getAttribute('aria-expanded') === 'true') await ui.click(ui.triggers()[0])
+  await ui.expectSwitch(A, 'medium', 1)
+  await ui.act(async () => { resolve({ ok: true }); await promise })
+  await ui.expectSwitch(PLAIN, undefined, 1)
+  await ui.expectSwitch(A, 'high', 1)
+  await ui.render(0)
+  await ui.render(2)
+  await ui.expectSwitch(PLAIN, undefined, 1)
+  await ui.expectSwitch(A, 'high', 1)
+  ui = await ui.reload()
+  await ui.expectSwitch(PLAIN, undefined)
+  await ui.expectSwitch(A, 'high')
+})
+
+test('memory uses the exact provider and model IDs, not their names, case folds, or the current model', async t => {
+  const ui = await mount(t, sessions(host(A)))
+  await ui.effort('High')
+  await ui.expectSwitch(B, 'medium')
+  await ui.effort('Low')
+  await ui.expectSwitch(TWIN, 'medium')
+  await ui.expectSwitch(A, 'high')
+  await ui.expectSwitch(B, 'low')
+})
+
+test('a loaded effort is not a preference until the user manually clicks that same valid level', async t => {
+  const h = host({ ...A, reasoningEffort: 'high' })
+  const ui = await mount(t, sessions(h))
+  await ui.expectSwitch(PLAIN, undefined)
+  await ui.expectSwitch(A, 'medium', 0)
+  await ui.act(async () => { h.directory.publish({ current: { ...A, reasoningEffort: 'high' } }) })
+  await ui.effort('High')
+  await ui.expectSwitch(PLAIN, undefined)
+  await ui.expectSwitch(A, 'high')
+})
+
+test('selecting a model does not turn its catalog default into a manual preference', async t => {
+  const h = host(A)
+  const ui = await mount(t, sessions(h))
+  await ui.expectSwitch(B, 'medium')
+  await ui.expectSwitch(A, 'medium')
+  const changed = groups.map(g => g.id !== B.provider ? g : {
+    ...g, models: g.models.map(m => ({ ...m, reasoning: { ...reasoning, defaultEffort: 'low' } })),
+  })
+  await ui.act(async () => { h.directory.publish({ groups: changed }) })
+  await ui.expectSwitch(B, 'low') // Medium is still supported but was never chosen.
+})
+
+test('a stale preference falls back to a supported default or no effort on the current catalog', async t => {
+  const h = host(A)
+  const ui = await mount(t, sessions(h))
+  await ui.effort('High')
+  await ui.expectSwitch(PLAIN, undefined)
+  await ui.expectSwitch(A, 'high') // Establish the remembered value before the catalog changes.
+  for (const [supported, expected] of [
+    [{ efforts: [efforts[0]], defaultEffort: 'low' }, 'low'],
+    [{ efforts: [efforts[0]] }, undefined],
+    [undefined, undefined],
+  ]) {
+    await ui.expectSwitch(PLAIN, undefined)
+    const changed = groups.map(g => g.id !== A.provider ? g : {
+      ...g, models: g.models.map(m => m.id !== A.model ? m : { ...m, reasoning: supported }),
+    })
+    await ui.act(async () => { h.directory.publish({ groups: changed }) })
+    await ui.expectSwitch(A, expected)
+    if (!supported) {
+      await ui.open()
+      assert.equal(ui.doc.querySelector('.t3mp-effort-row'), null, 'no effort control on a plain model')
+    }
+  }
+})
+
+test('Default clears only on success, including after a new instance', async t => {
+  const h = host(AUTO)
+  let ui = await mount(t, sessions(h))
+  await ui.effort('High')
+  h.next(refused)
+  await ui.effort('Default')
+  await ui.expectSwitch(A, 'medium')
+  await ui.expectSwitch(AUTO, 'high')
+  await ui.effort('Default')
+  assert.equal(h.calls.at(-1).reasoningEffort, undefined, 'Default asks for provider choice')
+  ui = await ui.reload()
+  await ui.expectSwitch(A, 'medium')
+  await ui.expectSwitch(AUTO, undefined)
+})
+
+for (const [name, reply] of [
+  ['Host refusal', refused],
+  ['no result', () => undefined],
+  ['rejected transport', () => Promise.reject(new Error('connection closed'))],
+]) {
+  test(`${name} does not replace an earlier successful effort`, async t => {
+    const h = host(A)
+    let ui = await mount(t, sessions(h))
+    await ui.effort('High')
+    h.next(reply)
+    await ui.effort('Low')
+    assert.deepEqual(h.calls.at(-1), { ...A, reasoningEffort: 'low' }, 'the unsuccessful path actually ran')
+    await ui.expectSwitch(PLAIN, undefined)
+    await ui.expectSwitch(A, 'high')
+    ui = await ui.reload()
+    await ui.expectSwitch(PLAIN, undefined)
+    await ui.expectSwitch(A, 'high')
+  })
+}
+
+test('localStorage failure after Host success reports the unsaved effort without undoing the model selection', async t => {
+  const h = host(A)
+  let ui = await mount(t, sessions(h))
+  await ui.effort('High')
+  const quota = t.mock.method(ui.window.Storage.prototype, 'setItem', () => {
+    throw new ui.window.DOMException('Quota exceeded', 'QuotaExceededError')
+  })
+  try {
+    await ui.effort('Low')
+    assert.ok(quota.mock.callCount() > 0, 'storage really refused this write')
+    assert.deepEqual(h.directory.store.getSnapshot().current, { ...A, reasoningEffort: 'low' })
+    assert.match(ui.triggers()[0].getAttribute('aria-label'), /Low/, 'selected effort remains in use')
+    const notice = ui.doc.querySelector('.t3mp-toast')?.textContent ?? ''
+    assert.match(notice, /remember|preference|stor(age|ed)|sav(e|ing)|persist/i,
+      'the toast identifies persistence, not the accepted Host selection')
+    assert.match(notice, /fail|not|cannot|couldn.t|unable|unsaved|denied|full|disabled/i,
+      'the toast makes the failure explicit')
+  } finally { quota.mock.restore() }
+  await ui.expectSwitch(PLAIN, undefined)
+  await ui.expectSwitch(A, 'high')
+  ui = await ui.reload()
+  await ui.expectSwitch(PLAIN, undefined)
+  await ui.expectSwitch(A, 'high')
+})
+
+// Two valid, 64×64, RGB PNG fixtures. jsdom implements File, but not bitmap
+// decoding or PNG canvas output. The shim recognizes these exact bytes only;
+// upload handlers, header/size checks, persistence and rendering are real.
+const RED = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdLep8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3IPanc8OLDQitxAAAAAElFTkSuQmCC', 'base64')
+const GREEN = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdLu58QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ24Pbjs8OLsrFddAAAAAElFTkSuQmCC', 'base64')
+const dataURL = png => `data:image/png;base64,${png.toString('base64')}`
+
+function bitmapBoundary({ window }) {
+  let attempts = 0
+  const drawn = new WeakMap()
+  window.createImageBitmap = async blob => {
+    attempts++
+    const bytes = Buffer.from(await blob.arrayBuffer())
+    if (![RED, GREEN].some(f => f.equals(bytes))) throw new Error('invalid image data')
+    return { width: 64, height: 64, bytes, close() {} }
+  }
+  const canvas = window.HTMLCanvasElement.prototype
+  canvas.getContext = function () {
+    return { drawImage: bitmap => drawn.set(this, bitmap.bytes) }
+  }
+  canvas.toDataURL = function () { return dataURL(drawn.get(this)) }
+  return { attempts: () => attempts }
+}
+
+async function upload(ui, bytes, type = 'image/png') {
+  const change = ui.doc.querySelector('button[data-t3mp-icon-change]')
+  const input = ui.doc.querySelector('input[type="file"][data-t3mp-icon-file]')
+  assert.ok(change && input, 'rail editing controls available')
+  let requested = false
+  input.addEventListener('click', () => { requested = true }, { once: true })
+  await ui.click(change)
+  assert.ok(requested, 'Change icon actually requested a file')
+  const file = new ui.window.File([bytes], 'provider-image', { type })
+  Object.defineProperty(input, 'files', { value: [file], configurable: true })
+  await ui.act(async () => { input.dispatchEvent(new ui.window.Event('change', { bubbles: true })) })
+  return ui.doc.querySelector('[data-t3mp-icon-status]')
+}
+
+function expectGlyphs(ui, id, png, ...locations) {
+  const nodes = [...ui.doc.querySelectorAll('[data-t3mp-glyph]')].filter(n => n.dataset.t3mpGlyph === id)
+  assert.ok(nodes.length, `visible glyphs for ${id}`)
+  for (const location of locations) {
+    assert.ok(nodes.some(node => node.closest(location)), `${id} has a glyph at ${location}`)
+  }
+  for (const glyph of nodes) {
+    const image = glyph.querySelector('img')
+    if (png) assert.equal(image?.getAttribute('src'), dataURL(png), `${id} uses its own image`)
+    else {
+      assert.equal(image, null, `${id} uses no custom image`)
+      assert.ok(glyph.textContent.trim(), `${id} has its fallback initials`)
+    }
+  }
+}
+
+async function searchFor(ui, text) {
+  const input = ui.search()
+  // Set the native input value, as typing would, not React's value tracker.
+  const set = Object.getOwnPropertyDescriptor(ui.window.HTMLInputElement.prototype, 'value').set
+  await ui.act(async () => {
+    set.call(input, text)
+    input.dispatchEvent(new ui.window.Event('input', { bubbles: true }))
+  })
+}
+
+test('rail uploads and reset change only that provider across glyphs, open seats and reloads', async t => {
+  const first = host(A), second = host(A)
+  let ui = await mount(t, sessions(first, second))
+  bitmapBoundary(ui)
+  await ui.open()
+  expectGlyphs(ui, A.provider, null, '.t3mp-trigger', '.t3mp-rail', '.t3mp-row')
+  // Editing the rail selection, not the current session's model.
+  await ui.click(ui.rail(B.provider))
+  assert.equal((await upload(ui, GREEN))?.getAttribute('role'), 'status')
+  expectGlyphs(ui, B.provider, GREEN, '.t3mp-rail', '.t3mp-row')
+  expectGlyphs(ui, A.provider, null, '.t3mp-trigger', '.t3mp-rail')
+  await ui.click(ui.rail(A.provider))
+  await upload(ui, RED)
+  expectGlyphs(ui, A.provider, RED, '.t3mp-trigger', '.t3mp-rail', '.t3mp-row')
+  assert.equal(ui.triggers()[1].querySelector('img')?.src, dataURL(RED), 'the other mounted seat updates too')
+  expectGlyphs(ui, B.provider, GREEN, '.t3mp-rail')
+  await searchFor(ui, 'Twin')
+  expectGlyphs(ui, A.provider, RED, '.t3mp-section-head', '.t3mp-row', '.t3mp-trigger')
+  expectGlyphs(ui, B.provider, GREEN, '.t3mp-section-head', '.t3mp-row')
+  ui = await ui.reload()
+  await ui.open()
+  expectGlyphs(ui, A.provider, RED, '.t3mp-trigger', '.t3mp-rail', '.t3mp-row')
+  expectGlyphs(ui, B.provider, GREEN)
+  const reset = ui.doc.querySelector('button[data-t3mp-icon-reset]')
+  assert.ok(reset, 'restore default action available')
+  await ui.click(reset)
+  expectGlyphs(ui, A.provider, null, '.t3mp-trigger', '.t3mp-rail', '.t3mp-row')
+  expectGlyphs(ui, B.provider, GREEN)
+  ui = await ui.reload()
+  await ui.open()
+  expectGlyphs(ui, A.provider, null)
+  expectGlyphs(ui, B.provider, GREEN)
+  assert.deepEqual([...first.calls, ...second.calls], [], 'editing icons never switches a model')
+})
+
+test('provider IDs named favorites or effort can still edit their own icon', async t => {
+  const h = host(A)
+  const reserved = ['favorites', 'effort'].map(id => ({
+    id, name: `Provider ${id}`, models: [{ id: 'only', name: `Model from ${id}` }],
+  }))
+  h.directory.publish({ groups: [...groups, ...reserved] })
+  const ui = await mount(t, sessions(h))
+  bitmapBoundary(ui)
+  await ui.open()
+  for (const [index, provider] of reserved.entries()) {
+    const railButton = [...ui.doc.querySelectorAll('[role="toolbar"] button')]
+      .find(b => b.getAttribute('aria-label') === provider.name)
+    assert.ok(railButton, `rail contains provider ${provider.id}`)
+    await ui.click(railButton)
+    const png = index ? GREEN : RED
+    await upload(ui, png)
+    expectGlyphs(ui, provider.id, png, '.t3mp-rail', '.t3mp-row')
+  }
+  expectGlyphs(ui, 'favorites', RED, '.t3mp-rail')
+  expectGlyphs(ui, A.provider, null, '.t3mp-trigger')
+})
+
+test('oversize, mislabeled, corrupt and unwritable replacements leave the original icon on screen and on reload', async t => {
+  let ui = await mount(t, sessions(host(A)))
+  const codec = bitmapBoundary(ui)
+  await ui.open()
+  await upload(ui, RED)
+  expectGlyphs(ui, A.provider, RED)
+  const changedIHDR = (width, height) => {
+    const bytes = Buffer.from(GREEN)
+    bytes.writeUInt32BE(width, 16)
+    bytes.writeUInt32BE(height, 20)
+    return bytes
+  }
+  for (const [name, bytes, type, expectDecode] of [
+    ['file > 2 MiB', Buffer.concat([GREEN, Buffer.alloc(2 * 1024 * 1024)]), 'image/png', false],
+    ['too wide', changedIHDR(4097, 1), 'image/png', false],
+    ['over 4 megapixels', changedIHDR(2001, 2000), 'image/png', false],
+    ['unsupported MIME', GREEN, 'text/plain', false],
+    ['content does not match MIME', GREEN, 'image/jpeg', false],
+    ['missing raster signature', Buffer.from('not a png'), 'image/png', false],
+    ['valid header but damaged pixels', GREEN.subarray(0, 40), 'image/png', true],
+  ]) {
+    const before = codec.attempts()
+    const notice = await upload(ui, bytes, type)
+    assert.equal(notice?.getAttribute('role'), 'alert', `${name} reports failure`)
+    assert.ok(notice.textContent.trim(), `${name} gives feedback`)
+    assert.equal(codec.attempts() - before, Number(expectDecode), `${name}: decoder boundary`)
+    expectGlyphs(ui, A.provider, RED)
+  }
+  const quota = t.mock.method(ui.window.Storage.prototype, 'setItem', () => {
+    throw new ui.window.DOMException('Quota exceeded', 'QuotaExceededError')
+  })
+  try {
+    const notice = await upload(ui, GREEN)
+    assert.ok(quota.mock.callCount() > 0, 'valid replacement reached persistence')
+    assert.equal(notice?.getAttribute('role'), 'alert', 'quota failure is reported')
+    expectGlyphs(ui, A.provider, RED)
+  } finally { quota.mock.restore() }
+  ui = await ui.reload()
+  await ui.open()
+  expectGlyphs(ui, A.provider, RED, '.t3mp-trigger', '.t3mp-rail', '.t3mp-row')
+})

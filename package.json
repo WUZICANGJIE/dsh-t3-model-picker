@@ -1,17 +1,14 @@
 {
   "name": "dsh-t3-model-picker",
-  "version": "1.1.0",
-  "description": "T3 Code's model picker for DeepSeek Harness: a provider rail, provider-grouped search, favorites, a Cmd/Ctrl+Shift+M toggle and Cmd/Ctrl+1..9 shortcuts in the composer.",
+  "version": "1.2.0-fork.1",
+  "description": "T3 Code's model picker for DeepSeek Harness with per-model reasoning-effort memory, custom provider icons, favorites and keyboard shortcuts.",
   "type": "module",
   "license": "MIT",
   "author": "yusufameri",
-  "homepage": "https://github.com/yusufameri/dsh-t3-model-picker#readme",
+  "homepage": "https://github.com/WUZICANGJIE/dsh-t3-model-picker#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/yusufameri/dsh-t3-model-picker.git"
-  },
-  "bugs": {
-    "url": "https://github.com/yusufameri/dsh-t3-model-picker/issues"
+    "url": "git+https://github.com/WUZICANGJIE/dsh-t3-model-picker.git"
   },
   "keywords": [
     "dsh-plugin",
@@ -21,6 +18,9 @@
     "model-picker",
     "t3code"
   ],
+  "scripts": {
+    "test": "node scripts/verify-shortcuts.mjs && node scripts/verify-preferences.mjs"
+  },
   "main": "index.js",
   "exports": {
     ".": "./index.js",

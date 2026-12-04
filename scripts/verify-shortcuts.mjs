@@ -17,6 +17,7 @@
  */
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { pathToFileURL } from 'node:url'
 
 const require = createRequire(import.meta.url)
 const CLIENT = new URL('../client.js', import.meta.url)
@@ -45,13 +46,31 @@ function load(moduleName) {
 
 const { JSDOM } = load('jsdom')
 
-/** A subscribable store in the shape the component's `useSnapshot` expects. */
-function createStore(snapshot, extra = {}) {
+/** The Host boundary: publish real snapshots and accept or refuse a selection. */
+export function createDirectory({ groups = GROUPS, current = CURRENT, onSelect = async () => ({ ok: true }) } = {}) {
   const listeners = new Set()
+  let snapshot = { status: 'ready', groups, current, failures: [], error: null }
+  const publish = (patch) => {
+    snapshot = { ...snapshot, ...patch }
+    for (const listener of listeners) listener()
+  }
   return {
-    getSnapshot: () => snapshot,
-    subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
-    ...extra,
+    store: {
+      getSnapshot: () => snapshot,
+      subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
+    },
+    load: async () => {},
+    async select(selection) {
+      publish({ status: 'selecting' })
+      try {
+        const result = await onSelect(selection)
+        if (result?.ok) publish({ current: { ...selection } })
+        return result
+      } finally {
+        publish({ status: 'ready' })
+      }
+    },
+    publish,
   }
 }
 
@@ -81,12 +100,15 @@ const GROUPS = [
 const CURRENT = { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'medium' }
 
 /** Boot a page, load the real client half, and hand back what a check needs. */
-async function boot({ platform }) {
+export async function boot({ platform = 'Linux', directoryFor, storage = [] } = {}) {
   const dom = new JSDOM('<!doctype html><html><body></body></html>', {
     url: 'http://localhost/',
     pretendToBeVisual: true,
   })
   const { window } = dom
+  // A new window gets a fresh plugin factory and only the previous origin's
+  // persistent storage, not its React state, module variables or sessionStorage.
+  for (const [key, value] of storage) window.localStorage.setItem(key, value)
   Object.defineProperty(window.navigator, 'platform', { value: platform, configurable: true })
   // jsdom does no layout, so the two measurements the component asks for come
   // back empty. Stand in for a laid-out node.
@@ -112,7 +134,10 @@ async function boot({ platform }) {
 
   let dictionary = null
   const disposers = []
-  const catalog = { ok: true, value: { routableProviders: ['deepseek', 'openai'] } }
+  const directory = createDirectory()
+  const resolveDirectory = directoryFor ?? (() => directory)
+  const groups = resolveDirectory('session-1').store.getSnapshot().groups
+  const catalog = { ok: true, value: { routableProviders: groups.map(group => group.id) } }
   let seat = null
   const ctx = {
     effect(fn) { disposers.push(fn()) },
@@ -122,19 +147,11 @@ async function boot({ platform }) {
     slots: {
       inject(_name, loadSeat) { return loadSeat() },
       register(options, component) {
-        seat = { component, props: options.inject('session-1') }
+        seat = { component, inject: options.inject }
         return () => {}
       },
     },
-    modelDirectories: {
-      directoryFor: () => {
-        const store = createStore(
-          { status: 'ready', groups: GROUPS, current: CURRENT, failures: [] },
-          { load: () => Promise.resolve(), select: () => Promise.resolve({ ok: true }) },
-        )
-        return { store, load: store.load, select: store.select }
-      },
-    },
+    modelDirectories: { directoryFor: resolveDirectory },
     sessions: { subagentAddress: () => undefined },
   }
 
@@ -162,7 +179,7 @@ async function boot({ platform }) {
         null,
         ...Array.from({ length: count }, (_, index) => h(
           seat.component,
-          { ...seat.props, t, key: `seat-${index}`, ...overrides },
+          { ...seat.inject(`session-${index + 1}`), t, key: `seat-${index}`, ...overrides },
         )),
       ))
     })
@@ -188,6 +205,7 @@ async function boot({ platform }) {
       for (const dispose of disposers.reverse()) {
         if (typeof dispose === 'function') dispose()
       }
+      window.close()
     },
   }
 }
@@ -208,11 +226,14 @@ async function main() {
   check('the search field takes focus on open', mac.search() !== null
     && mac.window.document.activeElement === mac.search())
 
-  // The same chord typed into the composer editor, not into the card.
+  // Moving focus to the editor dismisses the card. Flush that blur before
+  // sending another chord so the assertions do not depend on React batching.
   const editor = mac.window.document.createElement('textarea')
   mac.window.document.body.appendChild(editor)
-  editor.focus()
+  await mac.act(async () => { editor.focus() })
   await mac.press(MAC, editor)
+  check('Cmd+Shift+M opens the card from the focused editor', mac.panels() === 1)
+  await mac.press(MAC, mac.search())
   check('Cmd+Shift+M closes the card again', mac.panels() === 0, `panels=${mac.panels()}`)
 
   // The bare Cmd+M text binding is not the chord, so it must survive.
@@ -303,4 +324,4 @@ async function main() {
   process.exit(failures === 0 ? 0 : 1)
 }
 
-await main()
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) await main()
