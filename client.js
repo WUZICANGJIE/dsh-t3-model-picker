@@ -97,6 +97,8 @@ window.__ModuleLoader__.load({
       'effort.forModel': 'Effort · {model}',
       'effort.notSaved': 'Effort applied, but this browser could not remember it.',
       'effort.providerDefault': 'Default',
+      'effort.follow': 'Follow model default',
+      'effort.followNamed': 'Follow model default ({level})',
       'effort.back': 'Back to models',
       'warning.groupLoad': '{name} failed to load: {message}',
       'group.models': '{count} models',
@@ -139,6 +141,8 @@ window.__ModuleLoader__.load({
       'effort.forModel': '推理等级 · {model}',
       'effort.notSaved': '推理等级已应用，但未能保存在此浏览器中。',
       'effort.providerDefault': '默认',
+      'effort.follow': '跟随模型默认值',
+      'effort.followNamed': '跟随模型默认值（{level}）',
       'effort.back': '返回模型列表',
       'warning.groupLoad': '{name} 加载失败：{message}',
       'group.models': '{count} 个模型',
@@ -325,7 +329,8 @@ window.__ModuleLoader__.load({
       } catch (error) {
         console.warn('[t3-model-picker] effort was not readable:', error)
       }
-      return reasoning.defaultEffort
+      // Omitting the override lets DSH resolve the model default at call time.
+      return undefined
     }
 
     function rememberEffort({ provider, model, reasoningEffort }) {
@@ -861,10 +866,10 @@ window.__ModuleLoader__.load({
 
       const effortChoices = useMemo(() => {
         if (reasoning === undefined) return []
+        const level = reasoning.efforts.find(option => option.id === reasoning.defaultEffort)
+        const follow = level ? t('effort.followNamed', { level: level.name }) : t('effort.follow')
         return [
-          ...reasoning.defaultEffort === undefined
-            ? [{ key: 'provider-default', effort: undefined, label: t('effort.providerDefault') }]
-            : [],
+          { key: 'provider-default', effort: undefined, label: follow },
           ...reasoning.efforts.map(level => ({ key: `effort:${level.id}`, effort: level.id, label: level.name })),
         ]
       }, [reasoning, t])
@@ -983,14 +988,14 @@ window.__ModuleLoader__.load({
           model: current.model,
           ...effort === undefined ? {} : { reasoningEffort: effort },
         }
-        if (effectiveEffort === effort) {
+        if (current.reasoningEffort === effort) {
           // An explicit click on the already-active level is a preference too.
           saveAcceptedEffort(selection)
           close(true)
           return
         }
         void submit(selection, saveAcceptedEffort)
-      }, [close, current, effectiveEffort, saveAcceptedEffort, submit])
+      }, [close, current, saveAcceptedEffort, submit])
 
       const activate = useCallback((entry) => {
         if (entry === undefined) return
@@ -1227,7 +1232,7 @@ window.__ModuleLoader__.load({
       }
 
       const renderEffortRow = (choice, index) => {
-        const isSelected = effectiveEffort === choice.effort
+        const isSelected = current?.reasoningEffort === choice.effort
         const label = jumpLabels.get(choice.key)
         return h('button', {
           key: choice.key,

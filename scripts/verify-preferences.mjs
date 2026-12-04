@@ -79,33 +79,41 @@ async function mount(t, hosts, storage) {
     assert.ok(button && !button.disabled, `selectable model: ${route.provider}/${route.model}`)
     await page.click(button)
   }
-  const effort = async (label, index = 0) => {
+  const effortChoice = async (label, index = 0) => {
     await open(index)
     const footer = doc.querySelector('.t3mp-effort-row')
     assert.ok(footer && !footer.disabled, 'effort button available')
     await page.click(footer)
     const [button] = rows(label)
     assert.ok(button && !button.disabled, `selectable effort: ${label}`)
-    await page.click(button)
+    return button
   }
+  const effort = async (label, index = 0) => page.click(await effortChoice(label, index))
   const expectSwitch = async (route, expected, index = 0) => {
     const { calls } = hosts.get(`session-${index + 1}`)
     const before = calls.length
     await model(route, index)
     assert.equal(calls.length, before + 1, 'switch sent exactly one selection')
-    const { provider, model: id, reasoningEffort } = calls.at(-1)
-    assert.deepEqual({ provider, model: id, reasoningEffort }, { ...route, reasoningEffort: expected })
+    assert.deepEqual(calls.at(-1), expected === undefined ? route : { ...route, reasoningEffort: expected })
   }
   const reload = async () => {
     const storage = Object.entries(page.window.localStorage)
     await dispose()
     return mount(t, hosts, storage)
   }
-  return { ...page, doc, open, rail, model, effort, expectSwitch, reload }
+  return { ...page, doc, open, rail, model, effort, effortChoice, expectSwitch, reload }
 }
 
 const sessions = (...hosts) => new Map(hosts.map((value, i) => [`session-${i + 1}`, value]))
 const refused = () => ({ ok: false, error: { code: 'session/writer-held', message: 'session busy' } })
+
+async function changeDefaultToEconomy(ui, h, route) {
+  const groups = structuredClone(h.directory.store.getSnapshot().groups)
+  const model = groups.find(g => g.id === route.provider).models.find(m => m.id === route.model)
+  // Not the capitalized ID: users should see the name from the live directory.
+  model.reasoning = { defaultEffort: 'low', efforts: efforts.map(e => e.id === 'low' ? { ...e, name: 'Economy' } : e) }
+  await ui.act(async () => { h.directory.publish({ groups }) })
+}
 
 test('only a successful manual choice becomes visible to another session; persists across remount and reload', async t => {
   const first = host(A), second = host(PLAIN)
@@ -116,7 +124,7 @@ test('only a successful manual choice becomes visible to another session; persis
   assert.deepEqual(first.calls, [{ ...A, reasoningEffort: 'high' }], 'a genuine manual request is pending')
   // A second seat can switch independently before the first RPC settles.
   if (ui.triggers()[0].getAttribute('aria-expanded') === 'true') await ui.click(ui.triggers()[0])
-  await ui.expectSwitch(A, 'medium', 1)
+  await ui.expectSwitch(A, undefined, 1)
   await ui.act(async () => { resolve({ ok: true }); await promise })
   await ui.expectSwitch(PLAIN, undefined, 1)
   await ui.expectSwitch(A, 'high', 1)
@@ -132,9 +140,9 @@ test('only a successful manual choice becomes visible to another session; persis
 test('memory uses the exact provider and model IDs, not their names, case folds, or the current model', async t => {
   const ui = await mount(t, sessions(host(A)))
   await ui.effort('High')
-  await ui.expectSwitch(B, 'medium')
+  await ui.expectSwitch(B, undefined)
   await ui.effort('Low')
-  await ui.expectSwitch(TWIN, 'medium')
+  await ui.expectSwitch(TWIN, undefined)
   await ui.expectSwitch(A, 'high')
   await ui.expectSwitch(B, 'low')
 })
@@ -143,7 +151,7 @@ test('a loaded effort is not a preference until the user manually clicks that sa
   const h = host({ ...A, reasoningEffort: 'high' })
   const ui = await mount(t, sessions(h))
   await ui.expectSwitch(PLAIN, undefined)
-  await ui.expectSwitch(A, 'medium', 0)
+  await ui.expectSwitch(A, undefined, 0)
   await ui.act(async () => { h.directory.publish({ current: { ...A, reasoningEffort: 'high' } }) })
   await ui.effort('High')
   await ui.expectSwitch(PLAIN, undefined)
@@ -153,13 +161,11 @@ test('a loaded effort is not a preference until the user manually clicks that sa
 test('selecting a model does not turn its catalog default into a manual preference', async t => {
   const h = host(A)
   const ui = await mount(t, sessions(h))
-  await ui.expectSwitch(B, 'medium')
-  await ui.expectSwitch(A, 'medium')
-  const changed = groups.map(g => g.id !== B.provider ? g : {
-    ...g, models: g.models.map(m => ({ ...m, reasoning: { ...reasoning, defaultEffort: 'low' } })),
-  })
-  await ui.act(async () => { h.directory.publish({ groups: changed }) })
-  await ui.expectSwitch(B, 'low') // Medium is still supported but was never chosen.
+  await ui.expectSwitch(B, undefined)
+  await ui.expectSwitch(A, undefined)
+  await changeDefaultToEconomy(ui, h, B)
+  await ui.expectSwitch(B, undefined) // Medium is still supported but was never chosen.
+  assert.match(ui.triggers()[0].getAttribute('aria-label'), /Economy/)
 })
 
 test('a stale preference falls back to a supported default or no effort on the current catalog', async t => {
@@ -168,17 +174,14 @@ test('a stale preference falls back to a supported default or no effort on the c
   await ui.effort('High')
   await ui.expectSwitch(PLAIN, undefined)
   await ui.expectSwitch(A, 'high') // Establish the remembered value before the catalog changes.
-  for (const [supported, expected] of [
-    [{ efforts: [efforts[0]], defaultEffort: 'low' }, 'low'],
-    [{ efforts: [efforts[0]] }, undefined],
-    [undefined, undefined],
-  ]) {
+  for (const supported of [{ efforts: [efforts[0]], defaultEffort: 'low' }, { efforts: [efforts[0]] }, undefined]) {
     await ui.expectSwitch(PLAIN, undefined)
     const changed = groups.map(g => g.id !== A.provider ? g : {
       ...g, models: g.models.map(m => m.id !== A.model ? m : { ...m, reasoning: supported }),
     })
     await ui.act(async () => { h.directory.publish({ groups: changed }) })
-    await ui.expectSwitch(A, expected)
+    await ui.expectSwitch(A, undefined)
+    if (supported?.defaultEffort) assert.match(ui.triggers()[0].getAttribute('aria-label'), /Low/)
     if (!supported) {
       await ui.open()
       assert.equal(ui.doc.querySelector('.t3mp-effort-row'), null, 'no effort control on a plain model')
@@ -186,19 +189,64 @@ test('a stale preference falls back to a supported default or no effort on the c
   }
 })
 
-test('Default clears only on success, including after a new instance', async t => {
-  const h = host(AUTO)
+for (const [route, follow, manual] of [
+  [A, 'Follow model default (Medium)', 'Medium'], // Even an explicit value equal to the default needs resetting.
+  [AUTO, 'Follow model default', 'High'],
+]) {
+  test(`${follow}: rejected reset retains memory; accepted reset clears it across reload`, async t => {
+    const h = host(route)
+    let ui = await mount(t, sessions(h))
+    await ui.effort(manual)
+    h.next(refused)
+    const before = h.calls.length
+    await ui.effort(follow)
+    assert.deepEqual(h.calls.slice(before), [route], 'reset asks DSH to remove the explicit effort')
+    ui = await ui.reload()
+    await ui.expectSwitch(PLAIN, undefined)
+    await ui.expectSwitch(route, manual.toLowerCase())
+    const retry = h.calls.length
+    await ui.effort(follow)
+    assert.deepEqual(h.calls.slice(retry), [route], 'accepted reset also omits reasoningEffort')
+    await changeDefaultToEconomy(ui, h, route)
+    assert.match(ui.triggers()[0].getAttribute('aria-label'), /Economy/, 'current session follows the changed default')
+    const choice = await ui.effortChoice('Follow model default (Economy)')
+    assert.equal(choice.getAttribute('aria-checked'), 'true', 'following, not explicitly set to Low')
+    ui = await ui.reload()
+    await ui.expectSwitch(PLAIN, undefined)
+    await ui.expectSwitch(route, undefined)
+    assert.match(ui.triggers()[0].getAttribute('aria-label'), /Economy/, 'returning uses the latest catalog')
+  })
+}
+
+test('clicking Medium explicitly pins the current default even after a catalog change and reload', async t => {
+  const h = host(A)
+  let ui = await mount(t, sessions(h))
+  await ui.effort('Medium')
+  await changeDefaultToEconomy(ui, h, A)
+  assert.match(ui.triggers()[0].getAttribute('aria-label'), /Medium/, 'the current selection stays manual')
+  assert.equal((await ui.effortChoice('Medium')).getAttribute('aria-checked'), 'true')
+  ui = await ui.reload()
+  await ui.expectSwitch(PLAIN, undefined)
+  await ui.expectSwitch(A, 'medium')
+})
+
+test('reset on an implicit current selection drops only its saved route, without an RPC', async t => {
+  const h = host(A)
   let ui = await mount(t, sessions(h))
   await ui.effort('High')
-  h.next(refused)
-  await ui.effort('Default')
-  await ui.expectSwitch(A, 'medium')
-  await ui.expectSwitch(AUTO, 'high')
-  await ui.effort('Default')
-  assert.equal(h.calls.at(-1).reasoningEffort, undefined, 'Default asks for provider choice')
+  await ui.expectSwitch(B, undefined)
+  await ui.effort('Low')
+  await ui.expectSwitch(TWIN, undefined)
+  await ui.effort('High')
+  // Another seat has removed the current session's override, not this browser's memory.
+  await ui.act(async () => { h.directory.publish({ current: { ...A } }) })
+  const before = h.calls.length
+  await ui.effort('Follow model default (Medium)')
+  assert.equal(h.calls.length, before, 'an already-implicit session needs no Host selection')
   ui = await ui.reload()
-  await ui.expectSwitch(A, 'medium')
-  await ui.expectSwitch(AUTO, undefined)
+  await ui.expectSwitch(B, 'low')      // Same display labels and model ID, different provider ID.
+  await ui.expectSwitch(TWIN, 'high')  // Same provider and model label, different model ID.
+  await ui.expectSwitch(A, undefined)
 })
 
 for (const [name, reply] of [
