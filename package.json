@@ -1,6 +1,6 @@
 {
   "name": "@wuzicangjie/dsh-t3-model-picker",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "T3 Code's model picker for DeepSeek Harness with per-model reasoning-effort memory, automatic and custom provider icons, favorites and keyboard shortcuts.",
   "type": "module",
   "license": "MIT",

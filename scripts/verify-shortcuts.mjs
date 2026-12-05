@@ -271,7 +271,19 @@ async function main() {
   const effortRow = mac.window.document.querySelector('.t3mp-effort-row')
   check('the effort footer is reachable while open', effortRow !== null)
   await mac.click(effortRow)
-  check('the effort pane opens', mac.window.document.querySelector('.t3mp-pane-head') !== null)
+  const effortHead = mac.window.document.querySelector('.t3mp-pane-head')
+  const back = effortHead?.querySelector('button.t3mp-back') ?? null
+  check('the effort pane header contains only Back to models', back !== null
+    && effortHead.childElementCount === 1 && effortHead.textContent === mac.t('effort.back'))
+  check('Back to models is styled not to wrap', back !== null
+    && mac.window.getComputedStyle(back).whiteSpace === 'nowrap')
+  check('the effort dialog names the model for assistive technology',
+    mac.window.document.querySelector('.t3mp-panel')?.getAttribute('aria-label')
+      === mac.t('effort.forModel', { model: 'DeepSeek / DeepSeek Reasoner' }))
+  await mac.click(back)
+  check('Back to models restores the model list without closing the picker', mac.panels() === 1
+    && mac.window.document.querySelector('.t3mp-pane-head') === null)
+  await mac.click(mac.window.document.querySelector('.t3mp-effort-row'))
   await mac.press(MAC)
   check('the chord closes the card from the effort pane too', mac.panels() === 0, `panels=${mac.panels()}`)
 

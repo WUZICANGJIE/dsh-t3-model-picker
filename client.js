@@ -1446,7 +1446,6 @@ window.__ModuleLoader__.load({
             onMouseDown: (event) => { event.preventDefault() },
             onClick: () => { setPane(FAVORITES_PANE) },
           }, h(ChevronRightIcon, { className: 't3mp-back-icon' }), t('effort.back')),
-          h('span', { className: 't3mp-pane-title', title: effortContext }, effortContext ?? t('effort.row')),
         ))
       } else {
         if (state.error !== null && lastActionRef.current === 'load') {
@@ -1484,7 +1483,7 @@ window.__ModuleLoader__.load({
         className: 't3mp-panel',
         style: menuPos ?? { visibility: 'hidden', left: 0, top: 0 },
         role: 'dialog',
-        'aria-label': t('panel.aria'),
+        'aria-label': effortPane ? effortContext ?? t('effort.row') : t('panel.aria'),
         onKeyDown: onPanelKeyDown,
         onBlur: onPanelBlur,
       },
@@ -1700,13 +1699,13 @@ window.__ModuleLoader__.load({
 .t3mp-effort-value { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-primary); }
 .t3mp-effort-chevron { flex: 0 0 auto; color: var(--dsw-alias-label-caption); }
 
-.t3mp-pane-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px 4px; flex: 0 0 auto; }
+.t3mp-pane-head { display: flex; padding: 8px 12px 4px; flex: 0 0 auto; }
 .t3mp-back {
   display: inline-flex; align-items: center; gap: 4px; border: none; background: transparent;
   color: var(--dsw-alias-link); font-family: inherit; font-size: 12px; cursor: pointer; padding: 0;
+  white-space: nowrap;
 }
 .t3mp-back-icon { transform: rotate(180deg); }
-.t3mp-pane-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; font-weight: 600; color: var(--dsw-alias-label-caption); }
 
 .t3mp-trigger-glyph, .t3mp-rail-glyph, .t3mp-row-glyph, .t3mp-section-glyph {
   display: inline-flex; align-items: center; justify-content: center;
