@@ -57,13 +57,14 @@ window.__ModuleLoader__.load({
 
     // DSH serves these immutable, content-versioned paths via package exports.
     const BUILTIN_ICONS = new Map(Object.entries({
-      baseten: 'baseten-b66cf10492df.png',
-      chatgpt: 'chatgpt-358077c07de6.png',
-      deepseek: 'deepseek-60bcd2701023.png',
-      lithosai: 'lithosai-94b72920fc25.png',
-      'opencode-go': 'opencode-go-427ff6cdfc2f.png',
-      radiance: 'radiance-98e6f2063d03.png',
-      'local-inference': 'local-inference-117ae919096b.png',
+      baseten: ['baseten-light-8653eb3ada2c.svg', 'baseten-dark-2279275058e1.svg'],
+      chatgpt: ['chatgpt-light-857636d1428a.svg', 'chatgpt-dark-aa095f5c4302.svg'],
+      deepseek: 'deepseek-a9a662c540db.svg',
+      lithosai: ['lithosai-light-6a27c7b61b6d.svg', 'lithosai-dark-1f4e95c0f5d0.svg'],
+      'opencode-go': ['opencode-go-light-45bf98e296b3.svg', 'opencode-go-dark-8f5859ed6318.svg'],
+      openrouter: ['openrouter-light-a682f4d4487f.svg', 'openrouter-dark-88e6da0b6300.svg'],
+      radiance: 'radiance-6a67da9597cf.svg',
+      'local-inference': ['local-inference-light-40a11887e577.svg', 'local-inference-dark-c8be9b43e51b.svg'],
     }))
     const ICON_ALIASES = new Map([
       ['baseten'],
@@ -71,6 +72,7 @@ window.__ModuleLoader__.load({
       ['deepseek', 'deep-seek', 'deepseek-official', 'deepseek-account'],
       ['lithosai', 'lithos-ai'],
       ['opencode-go', 'opencode', 'opencode-zen', 'open-code-go'],
+      ['openrouter', 'open-router'],
       ['radiance'],
       ['local-inference', 'local', 'local-models', 'ollama', 'lm-studio', 'lmstudio', 'llama.cpp', 'llama-cpp', 'vllm', 'mlx-lm'],
     ].flatMap(([icon, ...aliases]) => [icon, ...aliases].map(alias => [alias, icon])))
@@ -712,24 +714,34 @@ window.__ModuleLoader__.load({
       const icon = brand && brand !== 'local-inference'
         ? brand : alias(providerId) ?? alias(name) ?? brand
       const asset = BUILTIN_ICONS.get(icon)
-      return asset && require.asset(`plugins/dsh-t3-model-picker/assets/provider-icons/${asset}`)
+      return asset && {
+        icon,
+        urls: [].concat(asset).map(file => require.asset(`plugins/dsh-t3-model-picker/assets/provider-icons/${file}`)),
+      }
     }
 
     function ProviderGlyph({ providerId, name, className, image, builtin }) {
       const [brokenImage, setBrokenImage] = useState(null)
-      const [brokenBuiltin, setBrokenBuiltin] = useState(null)
+      const [brokenBuiltins, setBrokenBuiltins] = useState([])
       const custom = image && image !== brokenImage
-      const src = custom ? image : builtin !== brokenBuiltin ? builtin : undefined
+      const sources = custom ? [image] : (builtin?.urls ?? []).filter(src => !brokenBuiltins.includes(src))
+      const unframed = !custom && sources.length > 0
       return h('span', {
         className,
         'data-t3mp-glyph': providerId,
+        'data-t3mp-unframed': unframed ? '' : undefined,
+        'data-t3mp-mark': unframed ? builtin.icon : undefined,
         'aria-hidden': true,
         style: { '--t3mp-accent': accentOf(providerId) },
-      }, src
-        ? h('img', { key: src, src, alt: '', draggable: false, onError: () => {
-          if (custom) setBrokenImage(src)
-          else setBrokenBuiltin(src)
-        } })
+      }, sources.length > 0
+        ? sources.map((src, index) => h('img', {
+          key: src, src, alt: '', draggable: false,
+          'data-t3mp-icon-theme': sources.length === 2 ? (index === 0 ? 'light' : 'dark') : undefined,
+          onError: () => {
+            if (custom) setBrokenImage(src)
+            else setBrokenBuiltins(broken => [...broken, src])
+          },
+        }))
         : initialsOf(name))
     }
 
@@ -1572,7 +1584,10 @@ window.__ModuleLoader__.load({
 }
 
 .t3mp-rail { width: 44px; flex: 0 0 44px; overflow: hidden; background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 55%, transparent); }
-.t3mp-rail-inner { display: flex; flex-direction: column; gap: 4px; padding: 4px; height: 100%; overflow-y: auto; }
+.t3mp-rail-inner {
+  box-sizing: border-box; display: flex; flex-direction: column; gap: 4px;
+  padding: 4px; height: 100%; overflow-y: auto; scrollbar-width: none;
+}
 .t3mp-rail-inner::-webkit-scrollbar { display: none; }
 .t3mp-rail-button {
   position: relative; display: flex; align-items: center; justify-content: center;
@@ -1621,7 +1636,7 @@ window.__ModuleLoader__.load({
 
 .t3mp-list {
   flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
-  padding: 6px 4px; scrollbar-gutter: stable both-edges;
+  padding: 6px 2px; scrollbar-gutter: stable both-edges;
 }
 .t3mp-status, .t3mp-empty { padding: 12px 12px; color: var(--dsw-alias-label-caption); font-size: 12px; }
 .t3mp-error, .t3mp-warning {
@@ -1702,6 +1717,22 @@ window.__ModuleLoader__.load({
 }
 .t3mp-rail-glyph { width: 24px; height: 24px; border-radius: 6px; font-size: 10px; }
 .t3mp-section-glyph { width: 12px; height: 12px; font-size: 7px; border-radius: 3px; }
+
+[data-t3mp-glyph][data-t3mp-unframed] { background: transparent; }
+/* Size the artwork rather than its slot. Keep one correction for both theme variants. */
+[data-t3mp-unframed] > img {
+  width: var(--t3mp-mark-size, 88%); height: var(--t3mp-mark-size, 88%); border-radius: 0;
+  transform: translate(var(--t3mp-mark-x, 0%), var(--t3mp-mark-y, 0%));
+}
+[data-t3mp-mark="opencode-go"] { --t3mp-mark-size: 74%; }
+[data-t3mp-mark="openrouter"] { --t3mp-mark-size: 82%; --t3mp-mark-x: -2%; }
+[data-t3mp-mark="deepseek"] { --t3mp-mark-x: 2%; --t3mp-mark-y: 1%; }
+[data-t3mp-mark="lithosai"] { --t3mp-mark-size: 94%; --t3mp-mark-y: 1%; }
+[data-t3mp-mark="baseten"] { --t3mp-mark-size: 84%; --t3mp-mark-x: -3%; --t3mp-mark-y: 4%; }
+[data-t3mp-mark="radiance"] { --t3mp-mark-x: 3%; --t3mp-mark-y: 2%; }
+[data-t3mp-mark="local-inference"] { --t3mp-mark-size: 92%; }
+body:not([data-ds-dark-theme]) [data-t3mp-icon-theme="dark"],
+body[data-ds-dark-theme] [data-t3mp-icon-theme="light"] { display: none; }
 
 .t3mp-toast {
   position: absolute; bottom: calc(100% + 8px); right: 0; z-index: 1200;

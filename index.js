@@ -4,6 +4,7 @@ const CLOUD_DOMAINS = new Map([
   ['openai.com', 'chatgpt'],
   ['chatgpt.com', 'chatgpt'],
   ['opencode.ai', 'opencode-go'],
+  ['openrouter.ai', 'openrouter'],
   ['lithosai.com', 'lithosai'],
   ['baseten.co', 'baseten'],
 ])

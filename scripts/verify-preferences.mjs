@@ -336,24 +336,33 @@ async function upload(ui, bytes, type = 'image/png') {
   return ui.doc.querySelector('[data-t3mp-icon-status]')
 }
 
-function expectGlyphs(ui, id, png, ...locations) {
+function expectGlyphs(ui, id, expected, ...locations) {
   const nodes = [...ui.doc.querySelectorAll('[data-t3mp-glyph]')].filter(n => n.dataset.t3mpGlyph === id)
   assert.ok(nodes.length, `visible glyphs for ${id}`)
   for (const location of locations) {
     assert.ok(nodes.some(node => node.closest(location)), `${id} has a glyph at ${location}`)
   }
   for (const glyph of nodes) {
-    const image = glyph.querySelector('img')
-    if (typeof png === 'string') {
-      const reference = image?.getAttribute('src')
-      assert.match(reference, new RegExp(`^plugins/dsh-t3-model-picker/assets/provider-icons/${png}-([a-f0-9]{12})\\.png$`, 'u'))
-      const bytes = readFileSync(createRequire(import.meta.url).resolve(reference.slice('plugins/'.length)))
-      assert.equal(bytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', 'PNG signature')
-      assert.deepEqual([bytes.readUInt32BE(16), bytes.readUInt32BE(20), bytes[24], bytes[25]], [120, 120, 8, 6], '120×120 RGBA PNG')
-      assert.equal(reference.match(/-([a-f0-9]{12})\./u)[1], createHash('sha1').update(bytes).digest('hex').slice(0, 12))
-    } else if (png) assert.equal(image?.getAttribute('src'), dataURL(png), `${id} uses its own image`)
-    else {
-      assert.equal(image, null, `${id} uses no image`)
+    const images = [...glyph.querySelectorAll('img')]
+    if (typeof expected === 'string') {
+      assert.ok(glyph.hasAttribute('data-t3mp-unframed'))
+      assert.equal(glyph.dataset.t3mpMark, expected, 'size by detected brand, not the provider’s display name or ID')
+      assert.ok(images.length === 1 || images.length === 2, `${id} has one mark or a pair of theme variants`)
+      for (const image of images) {
+        const suffix = image.dataset.t3mpIconTheme ? `-${image.dataset.t3mpIconTheme}` : ''
+        const reference = image.getAttribute('src')
+        assert.match(reference, new RegExp(`^plugins/dsh-t3-model-picker/assets/provider-icons/${expected}${suffix}-([a-f0-9]{12})\\.svg$`, 'u'))
+        const bytes = readFileSync(createRequire(import.meta.url).resolve(reference.slice('plugins/'.length)))
+        assert.match(bytes.toString(), /<svg\b/u)
+        assert.doesNotMatch(bytes.toString(), /<(?:image|script|foreignObject)\b|data:image\//iu)
+        assert.equal(reference.match(/-([a-f0-9]{12})\./u)[1], createHash('sha1').update(bytes).digest('hex').slice(0, 12))
+      }
+    } else if (expected) {
+      assert.deepEqual(images.map(image => image.getAttribute('src')), [dataURL(expected)], `${id} uses its own image`)
+      assert.equal(glyph.hasAttribute('data-t3mp-unframed'), false)
+      assert.equal(glyph.hasAttribute('data-t3mp-mark'), false)
+    } else {
+      assert.equal(images.length, 0, `${id} uses no image`)
       assert.ok(glyph.textContent.trim(), `${id} has its fallback initials`)
     }
   }
@@ -578,6 +587,35 @@ test('hostname hints and local aliases supply bundled icons everywhere without w
   assert.equal(ui.window.localStorage.length, 0)
 })
 
+test('OpenRouter appears by name or endpoint with official purple and green SVG variants', async t => {
+  const h = host({ provider: 'relay-router', model: 'only' })
+  const names = [['relay-router', 'Private alias'], ['custom-router', 'Open Router']]
+  h.directory.publish({ groups: names.map(([id, name]) => ({ id, name, models: [{ id: 'only', name: 'Router model' }] })) })
+  const route = hostIconRoute({ 'relay-router': { baseURL: 'https://openrouter.ai/api/v1' } })
+  const ui = await mount(t, sessions(h), [], () => route.fetch())
+  await ui.open()
+  for (const [id] of names) {
+    const glyph = ui.rail(id).querySelector('[data-t3mp-unframed]')
+    assert.ok(glyph, `${id} resolves to a badge without a tile`)
+    for (const [theme, color] of [['light', '#7624F4'], ['dark', '#C8FF00']]) {
+      const img = glyph.querySelector(`[data-t3mp-icon-theme="${theme}"]`)
+      const src = img?.getAttribute('src')
+      const match = src?.match(new RegExp(`openrouter-${theme}-([a-f0-9]{12})\\.svg$`, 'u'))
+      assert.ok(match, `${id}: published ${theme} SVG`)
+      const bytes = readFileSync(createRequire(import.meta.url).resolve(src.slice('plugins/'.length)))
+      assert.equal(match[1], createHash('sha1').update(bytes).digest('hex').slice(0, 12))
+      assert.ok(bytes.toString().includes(`fill="${color}"`))
+      assert.doesNotMatch(bytes.toString(), /<(?:image|script|foreignObject)\b/u)
+    }
+  }
+  const glyph = ui.triggers()[0].querySelector('[data-t3mp-unframed]')
+  for (const img of [...glyph.querySelectorAll('img')]) {
+    await ui.act(async () => img.dispatchEvent(new ui.window.Event('error')))
+  }
+  assert.equal(glyph.querySelector('img'), null, 'both failed images fall back to initials')
+  assert.equal(glyph.hasAttribute('data-t3mp-unframed'), false)
+})
+
 test('a manual image overrides the automatic icon; load failures and reset fall back without changing the provider', async t => {
   const h = host({ provider: 'deepseek', model: 'only' })
   h.directory.publish({ groups: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'only', name: 'One' }] }] })
@@ -592,7 +630,7 @@ test('a manual image overrides the automatic icon; load failures and reset fall 
     trigger.querySelector('img').dispatchEvent(new ui.window.Event('error'))
   })
   await failImage()
-  assert.match(trigger.querySelector('img')?.src, /deepseek-[a-f0-9]+\.png$/u)
+  assert.match(trigger.querySelector('img')?.src, /deepseek-[a-f0-9]+\.svg$/u)
   await failImage()
   assert.equal(trigger.querySelector('img'), null, 'a failed bundled image falls through to initials')
   await ui.click(ui.doc.querySelector('button[data-t3mp-icon-reset]'))
