@@ -1,7 +1,7 @@
 {
   "name": "dsh-t3-model-picker",
-  "version": "1.2.0-fork.2",
-  "description": "T3 Code's model picker for DeepSeek Harness with per-model reasoning-effort memory, custom provider icons, favorites and keyboard shortcuts.",
+  "version": "1.2.0-fork.3",
+  "description": "T3 Code's model picker for DeepSeek Harness with per-model reasoning-effort memory, automatic and custom provider icons, favorites and keyboard shortcuts.",
   "type": "module",
   "license": "MIT",
   "author": "yusufameri",
@@ -25,12 +25,20 @@
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./assets/provider-icons/baseten-b66cf10492df.png": "./assets/provider-icons/baseten.png",
+    "./assets/provider-icons/chatgpt-358077c07de6.png": "./assets/provider-icons/chatgpt.png",
+    "./assets/provider-icons/deepseek-60bcd2701023.png": "./assets/provider-icons/deepseek.png",
+    "./assets/provider-icons/lithosai-94b72920fc25.png": "./assets/provider-icons/lithosai.png",
+    "./assets/provider-icons/opencode-go-427ff6cdfc2f.png": "./assets/provider-icons/opencode-go.png",
+    "./assets/provider-icons/radiance-98e6f2063d03.png": "./assets/provider-icons/radiance.png",
+    "./assets/provider-icons/local-inference-019e8bd43a9e.svg": "./assets/provider-icons/local-inference.svg"
   },
   "files": [
     "index.js",
     "client.js",
     "cordis.patch.yml",
+    "assets/provider-icons",
     "README.md",
     "LICENSE"
   ],

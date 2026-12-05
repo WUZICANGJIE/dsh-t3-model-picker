@@ -9,7 +9,11 @@
  * those boundaries, pixel fidelity and browser focus need a real-browser check.
  */
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import test from 'node:test'
+import { apply as applyHost } from '../index.js'
 import { boot, createDirectory } from './verify-shortcuts.mjs'
 
 const A = { provider: 'Relay', model: 'shared' }
@@ -46,8 +50,8 @@ function host(current = A) {
   return { directory, calls, next: fn => replies.push(fn) }
 }
 
-async function mount(t, hosts, storage) {
-  const page = await boot({ directoryFor: id => hosts.get(id).directory, storage })
+async function mount(t, hosts, storage, fetch) {
+  const page = await boot({ directoryFor: id => hosts.get(id).directory, storage, fetch })
   let disposed = false
   const dispose = async () => {
     if (disposed) return
@@ -99,7 +103,7 @@ async function mount(t, hosts, storage) {
   const reload = async () => {
     const storage = Object.entries(page.window.localStorage)
     await dispose()
-    return mount(t, hosts, storage)
+    return mount(t, hosts, storage, fetch)
   }
   return { ...page, doc, open, rail, model, effort, effortChoice, expectSwitch, reload }
 }
@@ -340,9 +344,14 @@ function expectGlyphs(ui, id, png, ...locations) {
   }
   for (const glyph of nodes) {
     const image = glyph.querySelector('img')
-    if (png) assert.equal(image?.getAttribute('src'), dataURL(png), `${id} uses its own image`)
+    if (typeof png === 'string') {
+      const reference = image?.getAttribute('src')
+      assert.match(reference, new RegExp(`^plugins/dsh-t3-model-picker/assets/provider-icons/${png}-([a-f0-9]{12})\\.(png|svg)$`, 'u'))
+      const bytes = readFileSync(createRequire(import.meta.url).resolve(reference.slice('plugins/'.length)))
+      assert.equal(reference.match(/-([a-f0-9]{12})\./u)[1], createHash('sha1').update(bytes).digest('hex').slice(0, 12))
+    } else if (png) assert.equal(image?.getAttribute('src'), dataURL(png), `${id} uses its own image`)
     else {
-      assert.equal(image, null, `${id} uses no custom image`)
+      assert.equal(image, null, `${id} uses no image`)
       assert.ok(glyph.textContent.trim(), `${id} has its fallback initials`)
     }
   }
@@ -391,6 +400,113 @@ test('rail uploads and reset change only that provider across glyphs, open seats
   expectGlyphs(ui, A.provider, null)
   expectGlyphs(ui, B.provider, GREEN)
   assert.deepEqual([...first.calls, ...second.calls], [], 'editing icons never switches a model')
+})
+
+function hostIconRoute(entries, { dormant = [], unavailable = false } = {}) {
+  let route
+  applyHost({
+    inject(deps, fn) {
+      assert.deepEqual(deps, ['connection', 'llm', 'settings'])
+      fn({
+        effect(fn) { fn() },
+        connection: { fetch: { register(value) { route = value; return () => {} } } },
+        llm: {
+          listProviders: () => Object.keys(entries).filter(id => !dormant.includes(id)).map(id => ({ id })),
+          listConfigurableProviders: () => Object.keys(entries).map(provider => ({
+            provider, settingsNs: 'profiles', settingsPath: ['providers', provider],
+          })),
+        },
+        settings: {
+          describe(options) {
+            assert.deepEqual(options, { redactSecrets: true })
+            if (unavailable) throw new Error('must not leak settings errors')
+            return [{ ns: 'profiles', value: { providers: entries } }]
+          },
+        },
+      })
+    },
+  })
+  return route
+}
+
+test('the owner-only route returns only icon keys for active configured endpoints', async () => {
+  const route = hostIconRoute({
+    primary: { baseURL: 'https://sample-user:sample-password@API.DEEPSEEK.COM./v1?sample-token=1', headers: { Authorization: 'sample-secret' } },
+    secondary: { baseURL: 'https://model-123.api.baseten.co/environments/production/predict' },
+    local: { baseURL: 'http://[::1]:1234/v1' },
+    local2: { baseURL: 'http://127.16.0.1:11434/v1' },
+    local3: { baseURL: 'http://localhost:11434/v1' },
+    privateGateway: { baseURL: 'http://192.168.1.12:8000/v1' },
+    misleading: { baseURL: 'https://api.deepseek.com.example.test/v1' },
+    userInfo: { baseURL: 'https://openai.com@unknown.test' },
+    invalid: { baseURL: 'not a URL' },
+    wrongProtocol: { baseURL: 'ftp://api.openai.com' },
+    dormant: { baseURL: 'https://api.openai.com/v1' },
+  }, { dormant: ['dormant'] })
+  assert.equal(route.path, '/api/dsh-t3-model-picker/provider-icons')
+  assert.deepEqual(route.methods, ['GET'])
+  const reply = await route.fetch()
+  assert.equal(reply.headers.get('cache-control'), 'no-store')
+  assert.deepEqual(await reply.json(), [
+    ['primary', 'deepseek'], ['secondary', 'baseten'], ['local', 'local-inference'],
+    ['local2', 'local-inference'], ['local3', 'local-inference'],
+  ])
+  const unavailable = await hostIconRoute({ primary: {} }, { unavailable: true }).fetch()
+  assert.equal(unavailable.status, 503)
+  assert.deepEqual(await unavailable.json(), [])
+})
+
+test('hostname hints and local aliases supply bundled icons everywhere without writing browser preferences', async t => {
+  const routes = [
+    ['cloud-a', 'Private name', 'deepseek', 'https://api.deepseek.com/v1'],
+    ['cloud-b', 'OpenAI', 'deepseek', 'https://api.deepseek.com/anthropic/v1'],
+    ['work-openai', 'OpenAI', 'chatgpt'],
+    ['baseten', 'Other name', 'baseten'],
+    ['lithos', 'Lithos AI', 'lithosai'],
+    ['code-go', 'OpenCode Go', 'opencode-go'],
+    ['radiance', 'Radiance', 'radiance', 'http://localhost:3000/v1'],
+    ['hosted-local', 'LM Studio', 'local-inference'],
+    ['desktop', 'My desktop', 'local-inference', 'http://127.0.0.1:1234/v1'],
+    ['unknown', 'Not DeepSeek', null],
+  ]
+  const h = host({ provider: 'cloud-a', model: 'only' })
+  h.directory.publish({ groups: routes.map(([id, name]) => ({ id, name, models: [{ id: 'only', name: 'Test model' }] })) })
+  const route = hostIconRoute(Object.fromEntries(routes.map(([id, , , baseURL]) => [id, { baseURL }])))
+  let reads = 0
+  const ui = await mount(t, sessions(h), [], path => {
+    assert.equal(path, 'api/dsh-t3-model-picker/provider-icons', 'only the mount-relative Host route is read')
+    reads++
+    return route.fetch()
+  })
+  await ui.open()
+  for (const [id, , icon] of routes) expectGlyphs(ui, id, icon, '.t3mp-rail')
+  await searchFor(ui, 'Test model')
+  for (const [id, , icon] of routes) expectGlyphs(ui, id, icon, '.t3mp-section-head', '.t3mp-row')
+  expectGlyphs(ui, 'cloud-a', 'deepseek', '.t3mp-trigger')
+  assert.equal(reads, 1)
+  assert.equal(ui.window.localStorage.length, 0)
+})
+
+test('a manual image overrides the automatic icon; load failures and reset fall back without changing the provider', async t => {
+  const h = host({ provider: 'deepseek', model: 'only' })
+  h.directory.publish({ groups: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'only', name: 'One' }] }] })
+  const ui = await mount(t, sessions(h), [], async () => Response.json([], { status: 503 }))
+  bitmapBoundary(ui)
+  await ui.open()
+  expectGlyphs(ui, 'deepseek', 'deepseek')
+  await upload(ui, RED)
+  expectGlyphs(ui, 'deepseek', RED)
+  const trigger = ui.triggers()[0]
+  const failImage = () => ui.act(async () => {
+    trigger.querySelector('img').dispatchEvent(new ui.window.Event('error'))
+  })
+  await failImage()
+  assert.match(trigger.querySelector('img')?.src, /deepseek-[a-f0-9]+\.png$/u)
+  await failImage()
+  assert.equal(trigger.querySelector('img'), null, 'a failed bundled image falls through to initials')
+  await ui.click(ui.doc.querySelector('button[data-t3mp-icon-reset]'))
+  expectGlyphs(await ui.reload(), 'deepseek', 'deepseek', '.t3mp-trigger')
+  assert.deepEqual(h.calls, [])
 })
 
 test('provider IDs named favorites or effort can still edit their own icon', async t => {

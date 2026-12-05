@@ -55,6 +55,26 @@ window.__ModuleLoader__.load({
     const ICON_ACCEPT = 'image/png,image/jpeg,image/webp'
     const PNG_URL = 'data:image/png;base64,'
 
+    // DSH serves these immutable, content-versioned paths via package exports.
+    const BUILTIN_ICONS = new Map(Object.entries({
+      baseten: 'baseten-b66cf10492df.png',
+      chatgpt: 'chatgpt-358077c07de6.png',
+      deepseek: 'deepseek-60bcd2701023.png',
+      lithosai: 'lithosai-94b72920fc25.png',
+      'opencode-go': 'opencode-go-427ff6cdfc2f.png',
+      radiance: 'radiance-98e6f2063d03.png',
+      'local-inference': 'local-inference-019e8bd43a9e.svg',
+    }))
+    const ICON_ALIASES = new Map([
+      ['baseten'],
+      ['chatgpt', 'chat-gpt', 'openai', 'open-ai', 'openai-codex'],
+      ['deepseek', 'deep-seek', 'deepseek-official', 'deepseek-account'],
+      ['lithosai', 'lithos-ai'],
+      ['opencode-go', 'opencode', 'opencode-zen', 'open-code-go'],
+      ['radiance'],
+      ['local-inference', 'local', 'local-models', 'ollama', 'lm-studio', 'lmstudio', 'llama.cpp', 'llama-cpp', 'vllm', 'mlx-lm'],
+    ].flatMap(([icon, ...aliases]) => [icon, ...aliases].map(alias => [alias, icon])))
+
     /** Number of models reachable through the jump chord (Cmd/Ctrl+1..9). */
     const JUMP_COUNT = 9
 
@@ -521,6 +541,41 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** Best-effort branding hints; this never reads settings in the browser. */
+    function createProviderBrandStore() {
+      let value = new Map()
+      let request
+      const listeners = new Set()
+      const publish = next => { value = next; for (const listener of listeners) listener() }
+      const load = () => {
+        if (request !== undefined || typeof window.fetch !== 'function') return
+        const controller = new AbortController()
+        request = controller
+        const read = async () => {
+          const response = await window.fetch('api/dsh-t3-model-picker/provider-icons', { signal: controller.signal })
+          if (!response.ok) throw new Error('Provider icon hints unavailable')
+          const entries = await response.json()
+          if (!Array.isArray(entries)) throw new Error('Invalid provider icon hints')
+          if (request !== controller) return
+          publish(new Map(entries.filter(pair => Array.isArray(pair) && pair.length === 2
+            && typeof pair[0] === 'string' && BUILTIN_ICONS.has(pair[1]))))
+        }
+        void read().catch(() => { if (request === controller) request = undefined })
+      }
+      const cancel = () => { request?.abort(); request = undefined }
+      return {
+        getSnapshot: () => value,
+        subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
+        load,
+        refresh(clear = false) {
+          cancel()
+          if (clear) publish(new Map())
+          load()
+        },
+        dispose: cancel,
+      }
+    }
+
     // ---------------------------------------------------------- availability
 
     /**
@@ -652,15 +707,31 @@ window.__ModuleLoader__.load({
       return ACCENTS[hash % ACCENTS.length]
     }
 
-    function ProviderGlyph({ providerId, name, className, image }) {
-      const [broken, setBroken] = useState(null)
+    function builtinIcon(providerId, name, brand) {
+      const alias = text => ICON_ALIASES.get(text.trim().toLowerCase().replace(/[\s_]+/gu, '-'))
+      // A cloud hostname beats a display label, but a loopback endpoint can
+      // belong to a named local gateway such as Radiance with its own mark.
+      const icon = brand && brand !== 'local-inference'
+        ? brand : alias(providerId) ?? alias(name) ?? brand
+      const asset = BUILTIN_ICONS.get(icon)
+      return asset && require.asset(`plugins/dsh-t3-model-picker/assets/provider-icons/${asset}`)
+    }
+
+    function ProviderGlyph({ providerId, name, className, image, builtin }) {
+      const [brokenImage, setBrokenImage] = useState(null)
+      const [brokenBuiltin, setBrokenBuiltin] = useState(null)
+      const custom = image && image !== brokenImage
+      const src = custom ? image : builtin !== brokenBuiltin ? builtin : undefined
       return h('span', {
         className,
         'data-t3mp-glyph': providerId,
         'aria-hidden': true,
         style: { '--t3mp-accent': accentOf(providerId) },
-      }, image && image !== broken
-        ? h('img', { src: image, alt: '', draggable: false, onError: () => { setBroken(image) } })
+      }, src
+        ? h('img', { key: src, src, alt: '', draggable: false, onError: () => {
+          if (custom) setBrokenImage(src)
+          else setBrokenBuiltin(src)
+        } })
         : initialsOf(name))
     }
 
@@ -748,9 +819,14 @@ window.__ModuleLoader__.load({
      * @returns the seated control.
      */
     function ModelPicker({
-      locked, available, directory, load, select, favorites, providerIcons, routable, t,
+      locked, available, directory, load, select, favorites, providerIcons, providerBrands, routable, t,
     }) {
       const iconMap = useSnapshot(providerIcons)
+      const brands = useSnapshot(providerBrands)
+      const glyph = (providerId, name, className) => h(ProviderGlyph, {
+        providerId, name, className, image: iconMap.get(providerId),
+        builtin: builtinIcon(providerId, name, brands.get(providerId)),
+      })
       const choosingIcon = useRef(false)
       const state = useSnapshot(directory)
       const catalog = useSnapshot(routable)
@@ -933,7 +1009,8 @@ window.__ModuleLoader__.load({
         setOpen(true)
         reload()
         routable.load()
-      }, [current, favoriteList.length, reload, routable])
+        providerBrands.load()
+      }, [current, favoriteList.length, reload, routable, providerBrands])
 
       /** What the trigger click and the toggle chord both do. */
       const toggle = useCallback(() => {
@@ -1207,7 +1284,7 @@ window.__ModuleLoader__.load({
               row.unavailable ? h('span', { className: 't3mp-badge' }, t('badge.unavailable')) : null,
             ),
             h('span', { className: 't3mp-row-footer' },
-              h(ProviderGlyph, { providerId: row.provider, name: row.providerName, image: iconMap.get(row.provider), className: 't3mp-row-glyph' }),
+              glyph(row.provider, row.providerName, 't3mp-row-glyph'),
               h('span', { className: 't3mp-row-provider' }, row.providerName),
             ),
           ),
@@ -1265,7 +1342,7 @@ window.__ModuleLoader__.load({
 
       const renderSection = (section) => h('div', { className: 't3mp-section', key: section.id },
         h('div', { className: 't3mp-section-head' },
-          h(ProviderGlyph, { providerId: section.id, name: section.name, image: iconMap.get(section.id), className: 't3mp-section-glyph' }),
+          glyph(section.id, section.name, 't3mp-section-glyph'),
           h('span', { className: 't3mp-section-name' }, section.name),
           section.unavailable ? h('span', { className: 't3mp-badge' }, t('badge.unavailable')) : null,
         ),
@@ -1312,7 +1389,7 @@ window.__ModuleLoader__.load({
               : provider.name,
             onMouseDown: (event) => { event.preventDefault() },
             onClick: () => { railSelect(provider.id) },
-          }, h(ProviderGlyph, { providerId: provider.id, name: provider.name, image: iconMap.get(provider.id), className: 't3mp-rail-glyph' }))),
+          }, glyph(provider.id, provider.name, 't3mp-rail-glyph'))),
         ),
       )
 
@@ -1423,7 +1500,7 @@ window.__ModuleLoader__.load({
           onClick: toggle,
         },
           current !== null
-            ? h(ProviderGlyph, { providerId: current.provider, name: currentRow?.providerName ?? current.provider, image: iconMap.get(current.provider), className: 't3mp-trigger-glyph' })
+            ? glyph(current.provider, currentRow?.providerName ?? current.provider, 't3mp-trigger-glyph')
             : h(ChevronDownIcon, { className: 't3mp-trigger-fallback' }),
           h('span', { className: 't3mp-trigger-label' }, modelLabel),
           triggerUnavailable
@@ -1651,9 +1728,20 @@ window.__ModuleLoader__.load({
         return () => { window.removeEventListener('storage', refreshIcons) }
       }, 't3-model-picker: provider icons')
       const routable = createRoutableStore(ctx.remote)
+      const providerBrands = createProviderBrandStore()
+      ctx.effect(() => {
+        providerBrands.load()
+        return providerBrands.dispose
+      }, 't3-model-picker: provider icon hints')
 
-      const refresh = () => { void routable.load() }
-      ctx.on('connection/reset', refresh)
+      const refresh = () => {
+        void routable.load()
+        providerBrands.refresh()
+      }
+      ctx.on('connection/reset', () => {
+        void routable.load()
+        providerBrands.refresh(true)
+      })
       ctx.remote.$on('llm/adapters-updated', refresh)
       ctx.remote.$on('settings/document-updated', refresh)
 
@@ -1696,6 +1784,7 @@ window.__ModuleLoader__.load({
               : Promise.resolve(undefined),
             favorites,
             providerIcons,
+            providerBrands,
             routable,
           }
         },

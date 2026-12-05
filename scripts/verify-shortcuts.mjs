@@ -100,12 +100,13 @@ const GROUPS = [
 const CURRENT = { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'medium' }
 
 /** Boot a page, load the real client half, and hand back what a check needs. */
-export async function boot({ platform = 'Linux', directoryFor, storage = [] } = {}) {
+export async function boot({ platform = 'Linux', directoryFor, storage = [], fetch } = {}) {
   const dom = new JSDOM('<!doctype html><html><body></body></html>', {
     url: 'http://localhost/',
     pretendToBeVisual: true,
   })
   const { window } = dom
+  if (fetch !== undefined) window.fetch = fetch
   // A new window gets a fresh plugin factory and only the previous origin's
   // persistent storage, not its React state, module variables or sessionStorage.
   for (const [key, value] of storage) window.localStorage.setItem(key, value)
@@ -161,7 +162,8 @@ export async function boot({ platform = 'Linux', directoryFor, storage = [] } = 
 
   const definition = loaded.find(entry => entry.id === 'dsh-t3-model-picker')
   if (definition === undefined) throw new Error('client.js did not register its module')
-  definition.factory(name => require(name)).apply(ctx)
+  const loadModule = Object.assign(name => require(name), { asset: reference => reference })
+  definition.factory(loadModule).apply(ctx)
 
   const t = (key, params) => String(dictionary[key] ?? key).replace(
     /\{(\w+)\}/gu,
