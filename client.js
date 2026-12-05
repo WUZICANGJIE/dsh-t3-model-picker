@@ -63,7 +63,7 @@ window.__ModuleLoader__.load({
       lithosai: 'lithosai-94b72920fc25.png',
       'opencode-go': 'opencode-go-427ff6cdfc2f.png',
       radiance: 'radiance-98e6f2063d03.png',
-      'local-inference': 'local-inference-019e8bd43a9e.svg',
+      'local-inference': 'local-inference-117ae919096b.png',
     }))
     const ICON_ALIASES = new Map([
       ['baseten'],

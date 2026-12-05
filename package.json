@@ -1,6 +1,6 @@
 {
   "name": "dsh-t3-model-picker",
-  "version": "1.2.0-fork.3",
+  "version": "1.2.0-fork.4",
   "description": "T3 Code's model picker for DeepSeek Harness with per-model reasoning-effort memory, automatic and custom provider icons, favorites and keyboard shortcuts.",
   "type": "module",
   "license": "MIT",
@@ -32,7 +32,7 @@
     "./assets/provider-icons/lithosai-94b72920fc25.png": "./assets/provider-icons/lithosai.png",
     "./assets/provider-icons/opencode-go-427ff6cdfc2f.png": "./assets/provider-icons/opencode-go.png",
     "./assets/provider-icons/radiance-98e6f2063d03.png": "./assets/provider-icons/radiance.png",
-    "./assets/provider-icons/local-inference-019e8bd43a9e.svg": "./assets/provider-icons/local-inference.svg"
+    "./assets/provider-icons/local-inference-117ae919096b.png": "./assets/provider-icons/local-inference.png"
   },
   "files": [
     "index.js",

@@ -346,8 +346,10 @@ function expectGlyphs(ui, id, png, ...locations) {
     const image = glyph.querySelector('img')
     if (typeof png === 'string') {
       const reference = image?.getAttribute('src')
-      assert.match(reference, new RegExp(`^plugins/dsh-t3-model-picker/assets/provider-icons/${png}-([a-f0-9]{12})\\.(png|svg)$`, 'u'))
+      assert.match(reference, new RegExp(`^plugins/dsh-t3-model-picker/assets/provider-icons/${png}-([a-f0-9]{12})\\.png$`, 'u'))
       const bytes = readFileSync(createRequire(import.meta.url).resolve(reference.slice('plugins/'.length)))
+      assert.equal(bytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', 'PNG signature')
+      assert.deepEqual([bytes.readUInt32BE(16), bytes.readUInt32BE(20), bytes[24], bytes[25]], [120, 120, 8, 6], '120×120 RGBA PNG')
       assert.equal(reference.match(/-([a-f0-9]{12})\./u)[1], createHash('sha1').update(bytes).digest('hex').slice(0, 12))
     } else if (png) assert.equal(image?.getAttribute('src'), dataURL(png), `${id} uses its own image`)
     else {
