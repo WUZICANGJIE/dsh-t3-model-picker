@@ -100,7 +100,7 @@ const GROUPS = [
 const CURRENT = { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'medium' }
 
 /** Boot a page, load the real client half, and hand back what a check needs. */
-export async function boot({ platform = 'Linux', directoryFor, storage = [], fetch } = {}) {
+export async function boot({ platform = 'Linux', directoryFor, storage = [], fetch, modelCatalog } = {}) {
   const dom = new JSDOM('<!doctype html><html><body></body></html>', {
     url: 'http://localhost/',
     pretendToBeVisual: true,
@@ -144,7 +144,7 @@ export async function boot({ platform = 'Linux', directoryFor, storage = [], fet
     effect(fn) { disposers.push(fn()) },
     on() {},
     locale: { register(_ns, dicts) { dictionary = dicts.en } },
-    remote: { $on() {}, session: { modelCatalog: () => Promise.resolve(catalog) } },
+    remote: { $on() {}, session: { modelCatalog: modelCatalog ?? (() => Promise.resolve(catalog)) } },
     slots: {
       inject(_name, loadSeat) { return loadSeat() },
       register(options, component) {
@@ -318,6 +318,29 @@ async function main() {
   // A layout where M is not the letter m, such as Dvorak or a non-Latin one.
   await pc.press({ ctrlKey: true, shiftKey: true, code: 'KeyM', key: 'ь' })
   check('the chord follows the physical key, not the layout', pc.panels() === 1, `panels=${pc.panels()}`)
+
+  const scrolled = []
+  pc.window.Element.prototype.scrollIntoView = function () { scrolled.push(this) }
+  const [first, second] = pc.window.document.querySelectorAll('button[data-t3mp-row]')
+  const active = () => [...pc.window.document.querySelectorAll('.t3mp-row-active')]
+  const point = row => pc.act(async () => row.dispatchEvent(new pc.window.MouseEvent('pointermove', { bubbles: true })))
+  check('the idle picker uses only a check mark for its current model', active().length === 0
+    && first.querySelector('.t3mp-check') !== null && !first.classList.contains('t3mp-row-selected'))
+  check('model rows have an inline provider icon and no repeated provider text',
+    first.querySelector('.t3mp-row-title > .t3mp-row-glyph') !== null
+    && first.querySelector('.t3mp-row-provider') === null && first.getAttribute('aria-label')?.includes(' · DeepSeek'))
+  await point(second)
+  check('hover highlights the model row', active().length === 1 && active()[0] === second)
+  check('hover does not scroll the list', scrolled.length === 0)
+  await pc.press({ key: 'ArrowUp' }, pc.search())
+  await pc.press({ key: 'ArrowDown' }, pc.search())
+  check('arrow navigation still scrolls to each highlighted row',
+    scrolled.length === 2 && scrolled[0] === first && scrolled[1] === second && active().length === 1 && active()[0] === second)
+  await pc.press({ key: 'ArrowUp' }, pc.search())
+  await point(second)
+  check('moving the parked pointer takes the single highlight back from the keyboard', active().length === 1 && active()[0] === second)
+  await pc.act(async () => second.dispatchEvent(new pc.window.MouseEvent('pointerout', { bubbles: true, relatedTarget: pc.search() })))
+  check('a pointer highlight clears when the mouse leaves the row', active().length === 0)
 
   await pc.unmount()
   pc.dispose()

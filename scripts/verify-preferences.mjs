@@ -50,8 +50,8 @@ function host(current = A) {
   return { directory, calls, next: fn => replies.push(fn) }
 }
 
-async function mount(t, hosts, storage, fetch) {
-  const page = await boot({ directoryFor: id => hosts.get(id).directory, storage, fetch })
+async function mount(t, hosts, storage, fetch, modelCatalog) {
+  const page = await boot({ directoryFor: id => hosts.get(id).directory, storage, fetch, modelCatalog })
   let disposed = false
   const dispose = async () => {
     if (disposed) return
@@ -103,7 +103,7 @@ async function mount(t, hosts, storage, fetch) {
   const reload = async () => {
     const storage = Object.entries(page.window.localStorage)
     await dispose()
-    return mount(t, hosts, storage, fetch)
+    return mount(t, hosts, storage, fetch, modelCatalog)
   }
   return { ...page, doc, open, rail, model, effort, effortChoice, expectSwitch, reload }
 }
@@ -368,6 +368,95 @@ async function searchFor(ui, text) {
     input.dispatchEvent(new ui.window.Event('input', { bubbles: true }))
   })
 }
+
+test('a background catalog refresh keeps existing rows and empty results in place', async t => {
+  const h = host(A)
+  const ui = await mount(t, sessions(h))
+  await ui.open()
+  const list = ui.doc.querySelector('.t3mp-list')
+  const oldRows = [...list.querySelectorAll('[data-t3mp-row]')]
+  assert.ok(oldRows.length > 0)
+  await ui.act(async () => h.directory.publish({ status: 'loading' }))
+  assert.equal(ui.doc.querySelector('.t3mp-status')?.textContent ?? null, null, 'no loading block before cached rows')
+  assert.deepEqual([...list.querySelectorAll('[data-t3mp-row]')], oldRows)
+  await ui.act(async () => h.directory.publish({ status: 'ready' }))
+  await searchFor(ui, 'no matching model')
+  const empty = list.querySelector('.t3mp-empty')
+  assert.ok(empty)
+  await ui.act(async () => h.directory.publish({ status: 'loading' }))
+  assert.ok(list.querySelector('.t3mp-empty') === empty, 'the empty search result stays visible on refresh')
+  await ui.act(async () => h.directory.publish({ status: 'error', error: 'catalog unavailable' }))
+  assert.match(ui.doc.querySelector('.t3mp-error')?.textContent, /catalog unavailable/)
+})
+
+test('first-load UI appears only after the delay and only inside an empty list', async t => {
+  const h = host(A)
+  h.directory.publish({ groups: [], current: null, status: 'loading' })
+  const ui = await mount(t, sessions(h))
+  const { window } = ui
+  const pending = new Map()
+  let nextId = 0
+  const set = window.setTimeout.bind(window)
+  const clear = window.clearTimeout.bind(window)
+  t.mock.method(window, 'setTimeout', (fn, delay, ...args) => {
+    if (delay !== 200) return set(fn, delay, ...args)
+    const id = --nextId
+    pending.set(id, () => fn(...args))
+    return id
+  })
+  t.mock.method(window, 'clearTimeout', id => { if (!pending.delete(id)) clear(id) })
+  await ui.open()
+  assert.doesNotMatch(ui.triggers()[0].textContent, /Loading models/)
+  assert.equal(ui.doc.querySelector('.t3mp-status')?.textContent ?? null, null)
+  assert.equal(pending.size, 1)
+  await ui.act(async () => h.directory.publish({ groups, current: A, status: 'ready' }))
+  assert.equal(pending.size, 0, 'a fast read cancels the pending message')
+  assert.equal(ui.doc.querySelector('.t3mp-status'), null)
+  await ui.act(async () => h.directory.publish({ groups: [], current: null, status: 'loading' }))
+  const callbacks = [...pending.values()]
+  assert.equal(callbacks.length, 1)
+  pending.clear()
+  await ui.act(async () => callbacks[0]())
+  assert.equal(ui.doc.querySelector('.t3mp-list .t3mp-status[role="status"]')?.textContent, 'Loading models…')
+  await ui.act(async () => h.directory.publish({ groups, current: A, status: 'ready' }))
+  assert.equal(ui.doc.querySelector('.t3mp-status'), null)
+})
+
+test('availability badges keep the last answer until a new one arrives', async t => {
+  const h = host(A)
+  const { promise, resolve } = Promise.withResolvers()
+  const catalog = providers => ({ ok: true, value: { routableProviders: providers } })
+  let reads = 0
+  const ui = await mount(t, sessions(h), [], undefined,
+    async () => ++reads === 1 ? catalog([A.provider]) : promise)
+  await ui.open()
+  assert.match(ui.rail(B.provider).title, /Unavailable/)
+  await ui.click(ui.triggers()[0])
+  await ui.open()
+  assert.equal(reads, 2)
+  assert.match(ui.rail(B.provider).title, /Unavailable/, 'refresh does not remove the badge temporarily')
+  await ui.act(async () => { resolve(catalog([A.provider, B.provider])); await promise })
+  assert.doesNotMatch(ui.rail(B.provider).title, /Unavailable/)
+})
+
+test('compact rows still match provider names and Enter selects only a highlighted result', async t => {
+  const h = host(A)
+  const ui = await mount(t, sessions(h))
+  await ui.open()
+  await ui.press({ key: 'Enter' }, ui.search())
+  assert.deepEqual(h.calls, [], 'no invisible selection in the idle picker')
+  await searchFor(ui, 'Relay')
+  assert.ok(ui.doc.querySelector('.t3mp-section-name')?.textContent.includes('Relay'))
+  assert.ok(ui.doc.querySelectorAll('[data-t3mp-row]').length > 1, 'provider names still match')
+  await searchFor(ui, 'Plain')
+  const rows = [...ui.doc.querySelectorAll('[data-t3mp-row]')]
+  assert.equal(rows.length, 1)
+  assert.equal(rows[0].getAttribute('aria-label'), 'Plain model · Relay')
+  assert.equal(rows[0].textContent.includes('Relay'), false, 'provider is not repeated visually')
+  assert.ok(rows[0].classList.contains('t3mp-row-active'), 'search highlights its first result')
+  await ui.press({ key: 'Enter' }, ui.search())
+  assert.deepEqual(h.calls, [PLAIN])
+})
 
 test('rail uploads and reset change only that provider across glyphs, open seats and reloads', async t => {
   const first = host(A), second = host(A)

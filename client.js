@@ -14,8 +14,8 @@
  *
  * Shape and behavior follow T3 Code's ProviderModelPicker: a 44px provider
  * rail on the left (Favorites first), a borderless search field at the top of
- * the results column, model rows that carry a provider footer line, a star
- * toggle per row, and Cmd/Ctrl+1..9 jump shortcuts for the first nine rows of
+ * the results column, an inline provider icon and a star toggle per row, and
+ * Cmd/Ctrl+1..9 jump shortcuts for the first nine rows of
  * the visible list. Four deliberate departures:
  *   - search results are grouped under provider headings, where T3 renders one
  *     flat ranked list;
@@ -75,6 +75,8 @@ window.__ModuleLoader__.load({
       ['local-inference', 'local', 'local-models', 'ollama', 'lm-studio', 'lmstudio', 'llama.cpp', 'llama-cpp', 'vllm', 'mlx-lm'],
     ].flatMap(([icon, ...aliases]) => [icon, ...aliases].map(alias => [alias, icon])))
 
+    const INITIAL_LOADING_DELAY_MS = 200
+
     /** Number of models reachable through the jump chord (Cmd/Ctrl+1..9). */
     const JUMP_COUNT = 9
 
@@ -83,7 +85,6 @@ window.__ModuleLoader__.load({
 
     const EN = {
       'trigger.fallback': 'Select model',
-      'trigger.loading': 'Loading models…',
       'trigger.aria': 'Select model, current {model}',
       'trigger.ariaEffort': 'Select model, current {model}, reasoning effort {effort}',
       'badge.unavailable': 'Unavailable',
@@ -127,7 +128,6 @@ window.__ModuleLoader__.load({
 
     const ZH = {
       'trigger.fallback': '选择模型',
-      'trigger.loading': '正在加载模型…',
       'trigger.aria': '选择模型，当前 {model}',
       'trigger.ariaEffort': '选择模型，当前 {model}，推理等级 {effort}',
       'badge.unavailable': '不可用',
@@ -581,14 +581,14 @@ window.__ModuleLoader__.load({
     /**
      * The Host catalog's routable provider list, which is what marks a
      * provider "Unavailable" in the picker. The shared model directory does
-     * not carry it, so this reads the same `session/modelCatalog` RPC once
-     * per Host generation and refreshes on the events that can change it.
+     * not carry it, so this reads the same `session/modelCatalog` RPC and
+     * keeps the last successful answer on screen during a refresh.
      *
      * @param remote - the client remote service.
-     * @returns a snapshot store of `{ status, providers }`.
+     * @returns a snapshot store of `{ providers }`; null until the first successful read.
      */
     function createRoutableStore(remote) {
-      let value = { status: 'idle', providers: [] }
+      let value = { providers: null }
       const listeners = new Set()
       let inflight
       const publish = (next) => {
@@ -597,16 +597,14 @@ window.__ModuleLoader__.load({
       }
       const load = () => {
         if (inflight !== undefined) return inflight
-        publish({ status: 'loading', providers: value.providers })
         inflight = Promise.resolve()
           .then(() => remote.session.modelCatalog())
           .then((response) => {
             if (!response.ok) throw new Error(`${response.error.code}: ${response.error.message}`)
-            publish({ status: 'ready', providers: [...response.value.routableProviders] })
+            publish({ providers: [...response.value.routableProviders] })
           })
           .catch((error) => {
             console.warn('[t3-model-picker] provider availability unavailable:', error)
-            publish({ status: 'error', providers: [] })
           })
           .finally(() => { inflight = undefined })
         return inflight
@@ -835,7 +833,8 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = useState(false)
       const [pane, setPane] = useState(FAVORITES_PANE)
       const [query, setQuery] = useState('')
-      const [highlight, setHighlight] = useState(0)
+      const [activeRow, setActiveRow] = useState(null)
+      const [showInitialLoading, setShowInitialLoading] = useState(false)
       const [menuPos, setMenuPos] = useState(null)
       const [toast, setToast] = useState(null)
 
@@ -854,8 +853,8 @@ window.__ModuleLoader__.load({
         () => new Set(favoriteList.map(entry => `${entry.provider}\u0000${entry.model}`)),
         [favoriteList],
       )
-      const routableKnown = catalog.status === 'ready'
-      const routableSet = useMemo(() => new Set(catalog.providers), [catalog.providers])
+      const routableKnown = catalog.providers !== null
+      const routableSet = useMemo(() => new Set(catalog.providers ?? []), [catalog.providers])
 
       /** Every advertised model with the provider facts the rows render. */
       const allRows = useMemo(() => {
@@ -968,22 +967,19 @@ window.__ModuleLoader__.load({
         return labels
       }, [visibleRows])
 
+      const highlight = activeRow?.index ?? (searching && visibleRows.length > 0 ? 0 : null)
       const busy = state.status === 'selecting'
-      const waiting = current === null && state.status === 'loading'
+      const initialLoading = !effortPane && state.status === 'loading' && groups.length === 0
 
-      const modelLabel = waiting
-        ? t('trigger.loading')
-        : currentRow?.model.name
-          ?? (current === null ? t('trigger.fallback') : `${current.provider}/${current.model}`)
+      const modelLabel = currentRow?.model.name
+        ?? (current === null ? t('trigger.fallback') : `${current.provider}/${current.model}`)
       const effortContext = currentRow && t('effort.forModel', { model: `${currentRow.providerName} / ${modelLabel}` })
       const triggerLabel = effortLabel === undefined ? modelLabel : `${modelLabel} · ${effortLabel}`
-      const triggerAria = waiting
-        ? t('trigger.loading')
-        : current === null
-          ? t('trigger.fallback')
-          : effortLabel === undefined
-            ? t('trigger.aria', { model: modelLabel })
-            : t('trigger.ariaEffort', { model: modelLabel, effort: effortLabel })
+      const triggerAria = current === null
+        ? t('trigger.fallback')
+        : effortLabel === undefined
+          ? t('trigger.aria', { model: modelLabel })
+          : t('trigger.ariaEffort', { model: modelLabel, effort: effortLabel })
       const triggerUnavailable = currentRow?.unavailable === true
         || (current !== null && routableKnown && !routableSet.has(current.provider))
 
@@ -996,7 +992,7 @@ window.__ModuleLoader__.load({
         setOpen(false)
         setPane(FAVORITES_PANE)
         setQuery('')
-        setHighlight(0)
+        setActiveRow(null)
         if (restoreFocus === true) queueMicrotask(() => { triggerRef.current?.focus() })
       }, [])
 
@@ -1005,7 +1001,7 @@ window.__ModuleLoader__.load({
         triggerRef.current?.focus()
         setPane(favoriteList.length > 0 ? FAVORITES_PANE : (current?.provider ?? FAVORITES_PANE))
         setQuery('')
-        setHighlight(0)
+        setActiveRow(null)
         setOpen(true)
         reload()
         routable.load()
@@ -1090,20 +1086,25 @@ window.__ModuleLoader__.load({
         return () => { window.cancelAnimationFrame(frame) }
       }, [open])
 
-      // Highlight always names a live row of the shown pane.
+      // Fast opens and background refreshes never insert a block above rows.
+      useEffect(() => {
+        if (!open || !initialLoading) {
+          setShowInitialLoading(false)
+          return
+        }
+        const timer = window.setTimeout(() => setShowInitialLoading(true), INITIAL_LOADING_DELAY_MS)
+        return () => window.clearTimeout(timer)
+      }, [open, initialLoading])
+
+      // Reset an explicit highlight when navigating between different lists.
       useEffect(() => {
         if (!open) return
-        setHighlight(0)
+        setActiveRow(null)
       }, [open, pane, query])
 
       useEffect(() => {
-        if (highlight >= visibleRows.length) setHighlight(0)
-      }, [highlight, visibleRows.length])
-
-      useEffect(() => {
-        if (!open) return
-        rowRefs.current[highlight]?.scrollIntoView({ block: 'nearest' })
-      }, [highlight, open])
+        if (activeRow !== null && activeRow.index >= visibleRows.length) setActiveRow(null)
+      }, [activeRow, visibleRows.length])
 
       // Outside press closes the card.
       useEffect(() => {
@@ -1177,7 +1178,22 @@ window.__ModuleLoader__.load({
       const moveHighlight = (delta) => {
         const count = visibleRows.length
         if (count === 0) return
-        setHighlight((previous) => (previous + delta + count) % count)
+        const next = highlight === null ? (delta > 0 ? 0 : count - 1) : (highlight + delta + count) % count
+        setActiveRow({ index: next, source: 'keyboard' })
+        // Only keyboard navigation moves the list. Hover just changes the highlight.
+        if (next !== highlight) rowRefs.current[next]?.scrollIntoView({ block: 'nearest' })
+      }
+
+      const rowPointerEvents = (index, disabled) => disabled ? {} : {
+        onPointerMove(event) {
+          // Moving within a row can take the highlight back from the keyboard.
+          if (event.pointerType !== 'touch' && (activeRow?.source !== 'pointer' || activeRow.index !== index)) {
+            setActiveRow({ index, source: 'pointer' })
+          }
+        },
+        onPointerLeave() {
+          setActiveRow(row => row?.source === 'pointer' && row.index === index ? null : row)
+        },
       }
 
       const onPanelKeyDown = (event) => {
@@ -1208,7 +1224,7 @@ window.__ModuleLoader__.load({
         if (event.key === 'Enter') {
           if (document.activeElement === searchRef.current) {
             event.preventDefault()
-            activate(visibleRows[highlight])
+            if (highlight !== null) activate(visibleRows[highlight])
           }
         }
       }
@@ -1226,7 +1242,7 @@ window.__ModuleLoader__.load({
       const railSelect = (id) => {
         setPane(id)
         setQuery('')
-        setHighlight(0)
+        setActiveRow(null)
         searchRef.current?.focus({ preventScroll: true })
       }
 
@@ -1264,28 +1280,25 @@ window.__ModuleLoader__.load({
           ref: (node) => { rowRefs.current[index] = node },
           type: 'button',
           role: 'menuitemradio',
+          'aria-label': [row.model.name, row.providerName, row.unavailable && t('badge.unavailable')].filter(Boolean).join(' · '),
           'aria-checked': isSelected,
           'aria-disabled': disabled || undefined,
           'data-t3mp-row': '',
           className: [
             't3mp-row',
-            isSelected && 't3mp-row-selected',
             highlight === index && 't3mp-row-active',
             disabled && 't3mp-row-disabled',
           ].filter(Boolean).join(' '),
           disabled,
-          onMouseEnter: () => { setHighlight(index) },
+          ...rowPointerEvents(index, disabled),
           onMouseDown: (event) => { event.preventDefault() },
           onClick: () => { chooseModel(row) },
         },
           h('span', { className: 't3mp-row-main' },
             h('span', { className: 't3mp-row-title' },
+              glyph(row.provider, row.providerName, 't3mp-row-glyph'),
               h('span', { className: 't3mp-row-name' }, row.model.name),
               row.unavailable ? h('span', { className: 't3mp-badge' }, t('badge.unavailable')) : null,
-            ),
-            h('span', { className: 't3mp-row-footer' },
-              glyph(row.provider, row.providerName, 't3mp-row-glyph'),
-              h('span', { className: 't3mp-row-provider' }, row.providerName),
             ),
           ),
           h('span', { className: 't3mp-row-end' },
@@ -1320,11 +1333,10 @@ window.__ModuleLoader__.load({
           'data-t3mp-row': '',
           className: [
             't3mp-row',
-            isSelected && 't3mp-row-selected',
             highlight === index && 't3mp-row-active',
           ].filter(Boolean).join(' '),
           disabled: busy,
-          onMouseEnter: () => { setHighlight(index) },
+          ...rowPointerEvents(index, busy),
           onMouseDown: (event) => { event.preventDefault() },
           onClick: () => { chooseEffort(choice.effort) },
         },
@@ -1355,7 +1367,8 @@ window.__ModuleLoader__.load({
           ? listed.sections.map(renderSection)
           : listed.rows.map((row, index) => renderModelRow(row, index))
 
-      const empty = state.status === 'ready' && visibleRows.length === 0
+      const empty = visibleRows.length === 0
+        && (state.status === 'ready' || (state.status === 'loading' && groups.length > 0))
 
       const rail = searching ? null : h('div', {
         ref: railRef,
@@ -1424,9 +1437,6 @@ window.__ModuleLoader__.load({
           h('span', { className: 't3mp-pane-title', title: effortContext }, effortContext ?? t('effort.row')),
         ))
       } else {
-        if (state.status === 'loading') {
-          statusNodes.push(h('div', { className: 't3mp-status', key: 'loading' }, t('status.loading')))
-        }
         if (state.error !== null && lastActionRef.current === 'load') {
           statusNodes.push(h('div', { className: 't3mp-error', key: 'error' },
             h('span', {}, t('error.load', { message: state.error })),
@@ -1474,8 +1484,12 @@ window.__ModuleLoader__.load({
             store: providerIcons, choosing: choosingIcon, t,
           }) : null,
           statusNodes,
-          h('div', { className: 't3mp-list scrollable' }, resultNodes),
-          empty ? h('div', { className: 't3mp-empty' }, t('empty.models')) : null,
+          h('div', { className: 't3mp-list scrollable' },
+            resultNodes,
+            initialLoading && showInitialLoading
+              ? h('div', { className: 't3mp-status', role: 'status' }, t('status.loading')) : null,
+            empty ? h('div', { className: 't3mp-empty' }, t('empty.models')) : null,
+          ),
           effortRow,
         ),
       )
@@ -1605,7 +1619,10 @@ window.__ModuleLoader__.load({
 .t3mp-icon-error { color: var(--dsw-alias-state-error-primary); }
 [data-t3mp-glyph] > img { width: 100%; height: 100%; object-fit: contain; border-radius: inherit; }
 
-.t3mp-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 6px 2px 6px 8px; }
+.t3mp-list {
+  flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  padding: 6px 4px; scrollbar-gutter: stable both-edges;
+}
 .t3mp-status, .t3mp-empty { padding: 12px 12px; color: var(--dsw-alias-label-caption); font-size: 12px; }
 .t3mp-error, .t3mp-warning {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -1621,26 +1638,25 @@ window.__ModuleLoader__.load({
 
 .t3mp-section { margin-bottom: 4px; }
 .t3mp-section-head { display: flex; align-items: center; gap: 6px; padding: 6px 8px 2px; }
-.t3mp-section-glyph, .t3mp-row-glyph { transform: scale(0.75); transform-origin: left center; }
-.t3mp-section-glyph { transform: scale(0.875); }
+.t3mp-section-glyph { transform: scale(0.875); transform-origin: left center; }
 .t3mp-section-name { font-size: 11px; font-weight: 600; letter-spacing: 0.02em; color: var(--dsw-alias-label-caption); text-transform: none; }
 
 .t3mp-row {
-  display: flex; align-items: center; gap: 12px; width: 100%; max-width: 100%; min-width: 0;
+  --t3mp-row-gap: 2px;
+  position: relative; display: flex; align-items: center; gap: 12px; width: 100%; max-width: 100%; min-width: 0;
   padding: 8px; border: none; border-radius: 8px; background: transparent;
   color: inherit; text-align: left; cursor: pointer; font-family: inherit;
-  transition: background-color 100ms ease, color 100ms ease;
 }
-.t3mp-row + .t3mp-row { margin-top: 2px; }
-.t3mp-row-active, .t3mp-row:hover { background: color-mix(in srgb, var(--dsw-specific-menu) 88%, var(--dsw-alias-label-primary)); }
-.t3mp-row-selected { background: color-mix(in srgb, var(--dsw-alias-label-primary) 8%, transparent); }
-.t3mp-row-selected.t3mp-row-active { background: color-mix(in srgb, var(--dsw-specific-menu) 88%, var(--dsw-alias-label-primary)); }
+.t3mp-row + .t3mp-row { margin-top: var(--t3mp-row-gap); }
+/* Keep the painted gap, but let the preceding row own its pointer area. */
+.t3mp-row:has(+ .t3mp-row)::after {
+  content: ''; position: absolute; inset: 100% 0 auto; height: var(--t3mp-row-gap);
+}
+.t3mp-row-active { background: color-mix(in srgb, var(--dsw-specific-menu) 88%, var(--dsw-alias-label-primary)); }
 .t3mp-row-disabled { opacity: 0.5; cursor: not-allowed; }
-.t3mp-row-main { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex: 1 1 auto; }
+.t3mp-row-main { min-width: 0; flex: 1 1 auto; }
 .t3mp-row-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .t3mp-row-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 500; line-height: 1.35; }
-.t3mp-row-footer { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--dsw-alias-label-caption); }
-.t3mp-row-provider { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 400; line-height: 1.35; }
 .t3mp-row-end { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
 .t3mp-check { color: var(--dsw-alias-label-primary); flex: 0 0 auto; }
 .t3mp-kbd {
@@ -1654,7 +1670,7 @@ window.__ModuleLoader__.load({
   width: 22px; height: 22px; border-radius: 6px; cursor: pointer;
   color: var(--dsw-alias-label-caption); opacity: 0.64; transition: opacity 100ms ease, color 100ms ease;
 }
-.t3mp-row:hover .t3mp-star, .t3mp-row-active .t3mp-star { opacity: 1; }
+.t3mp-row-active .t3mp-star { opacity: 1; }
 .t3mp-star-on { opacity: 1; color: #eab308; }
 
 .t3mp-effort-row {
