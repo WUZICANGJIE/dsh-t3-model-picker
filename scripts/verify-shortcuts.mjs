@@ -160,7 +160,7 @@ export async function boot({ platform = 'Linux', directoryFor, storage = [], fet
   window.__ModuleLoader__ = { load: (definition) => { loaded.push(definition) } }
   new Function(readFileSync(CLIENT, 'utf8'))()
 
-  const definition = loaded.find(entry => entry.id === 'dsh-t3-model-picker')
+  const definition = loaded.find(entry => entry.id === '@wuzicangjie/dsh-t3-model-picker')
   if (definition === undefined) throw new Error('client.js did not register its module')
   const loadModule = Object.assign(name => require(name), { asset: reference => reference })
   definition.factory(loadModule).apply(ctx)

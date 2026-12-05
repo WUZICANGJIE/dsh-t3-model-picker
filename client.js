@@ -29,7 +29,7 @@
  */
 
 window.__ModuleLoader__.load({
-  id: 'dsh-t3-model-picker',
+  id: '@wuzicangjie/dsh-t3-model-picker',
   factory(require) {
     const React = require('react')
     const ReactDOM = require('react-dom')
@@ -716,7 +716,7 @@ window.__ModuleLoader__.load({
       const asset = BUILTIN_ICONS.get(icon)
       return asset && {
         icon,
-        urls: [].concat(asset).map(file => require.asset(`plugins/dsh-t3-model-picker/assets/provider-icons/${file}`)),
+        urls: [].concat(asset).map(file => require.asset(`plugins/@wuzicangjie/dsh-t3-model-picker/assets/provider-icons/${file}`)),
       }
     }
 

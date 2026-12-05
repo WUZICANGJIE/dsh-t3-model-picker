@@ -1,9 +1,13 @@
 {
-  "name": "dsh-t3-model-picker",
-  "version": "1.2.0-fork.6",
+  "name": "@wuzicangjie/dsh-t3-model-picker",
+  "version": "1.2.0",
   "description": "T3 Code's model picker for DeepSeek Harness with per-model reasoning-effort memory, automatic and custom provider icons, favorites and keyboard shortcuts.",
   "type": "module",
   "license": "MIT",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "author": "yusufameri",
   "homepage": "https://github.com/WUZICANGJIE/dsh-t3-model-picker#readme",
   "repository": {
@@ -20,6 +24,11 @@
   ],
   "scripts": {
     "test": "node scripts/verify-shortcuts.mjs && node scripts/verify-preferences.mjs"
+  },
+  "devDependencies": {
+    "jsdom": "31.0.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
   },
   "main": "index.js",
   "exports": {

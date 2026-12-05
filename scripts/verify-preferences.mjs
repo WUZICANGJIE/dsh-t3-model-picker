@@ -351,7 +351,7 @@ function expectGlyphs(ui, id, expected, ...locations) {
       for (const image of images) {
         const suffix = image.dataset.t3mpIconTheme ? `-${image.dataset.t3mpIconTheme}` : ''
         const reference = image.getAttribute('src')
-        assert.match(reference, new RegExp(`^plugins/dsh-t3-model-picker/assets/provider-icons/${expected}${suffix}-([a-f0-9]{12})\\.svg$`, 'u'))
+        assert.match(reference, new RegExp(`^plugins/@wuzicangjie/dsh-t3-model-picker/assets/provider-icons/${expected}${suffix}-([a-f0-9]{12})\\.svg$`, 'u'))
         const bytes = readFileSync(createRequire(import.meta.url).resolve(reference.slice('plugins/'.length)))
         assert.match(bytes.toString(), /<svg\b/u)
         assert.doesNotMatch(bytes.toString(), /<(?:image|script|foreignObject)\b|data:image\//iu)

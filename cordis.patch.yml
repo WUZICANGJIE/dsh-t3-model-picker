@@ -2,4 +2,4 @@
 # The Client half (`./client`) shadows the shipped composer model seat.
 - insert:
     - id: t3-model-picker
-      name: 'dsh-t3-model-picker'
+      name: '@wuzicangjie/dsh-t3-model-picker'
