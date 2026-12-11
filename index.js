@@ -8,18 +8,25 @@ const CLOUD_DOMAINS = new Map([
   ['lithosai.com', 'lithosai'],
   ['baseten.co', 'baseten'],
 ])
+const LOOPBACK_V4_RE = /^127\.\d+\.\d+\.\d+$/u
+const NO_STORE_HEADERS = { 'cache-control': 'no-store' }
+const REDACT_OPTIONS = { redactSecrets: true }
 
 function endpointIcon(baseURL) {
-  if (typeof baseURL !== 'string') return undefined
+  if (typeof baseURL !== 'string' || baseURL.length === 0) return undefined
   let url
   try { url = new URL(baseURL) } catch { return undefined }
   if (url.protocol !== 'https:' && url.protocol !== 'http:') return undefined
-  const host = url.hostname.replace(/\.$/u, '')
-  for (const [domain, icon] of CLOUD_DOMAINS) {
-    if (host === domain || host.endsWith(`.${domain}`)) return icon
+  let host = url.hostname
+  if (host.length > 0 && host.charCodeAt(host.length - 1) === 46) host = host.slice(0, -1)
+  const exact = CLOUD_DOMAINS.get(host)
+  if (exact !== undefined) return exact
+  for (let dot = host.indexOf('.'); dot !== -1; dot = host.indexOf('.', dot + 1)) {
+    const icon = CLOUD_DOMAINS.get(host.slice(dot + 1))
+    if (icon !== undefined) return icon
   }
   if (host === 'localhost' || host.endsWith('.localhost') || host === '[::1]'
-    || /^127\.\d+\.\d+\.\d+$/u.test(host)) return 'local-inference'
+    || LOOPBACK_V4_RE.test(host)) return 'local-inference'
 }
 
 function getOwn(value, key) {
@@ -27,15 +34,27 @@ function getOwn(value, key) {
 }
 
 function configuredIcons({ llm, settings }) {
-  const active = new Set(llm.listProviders().map(entry => entry.id))
-  const providers = llm.listConfigurableProviders().filter(entry => active.has(entry.provider))
+  const active = new Set()
+  for (const entry of llm.listProviders()) active.add(entry.id)
+  if (active.size === 0) return []
+  const providers = []
+  for (const entry of llm.listConfigurableProviders()) {
+    if (active.has(entry.provider)) providers.push(entry)
+  }
   if (providers.length === 0) return []
-  const namespaces = new Map(settings.describe({ redactSecrets: true }).map(entry => [entry.ns, entry.value]))
-  return providers.flatMap(({ provider, settingsNs, settingsPath }) => {
-    const profile = settingsPath.reduce(getOwn, namespaces.get(settingsNs))
+  const namespaces = new Map()
+  for (const entry of settings.describe(REDACT_OPTIONS)) namespaces.set(entry.ns, entry.value)
+  const result = []
+  for (let i = 0; i < providers.length; i += 1) {
+    const { provider, settingsNs, settingsPath } = providers[i]
+    let profile = namespaces.get(settingsNs)
+    for (let j = 0; j < settingsPath.length && profile !== undefined; j += 1) {
+      profile = getOwn(profile, settingsPath[j])
+    }
     const icon = endpointIcon(getOwn(profile, 'baseURL'))
-    return icon === undefined ? [] : [[provider, icon]]
-  })
+    if (icon !== undefined) result.push([provider, icon])
+  }
+  return result
 }
 
 export function apply(ctx) {
@@ -47,9 +66,8 @@ export function apply(ctx) {
       methods: ['GET'],
       requestBody: 'buffered',
       async fetch() {
-        const headers = { 'cache-control': 'no-store' }
-        try { return Response.json(configuredIcons(child), { headers }) }
-        catch { return Response.json([], { status: 503, headers }) }
+        try { return Response.json(configuredIcons(child), { headers: NO_STORE_HEADERS }) }
+        catch { return Response.json([], { status: 503, headers: NO_STORE_HEADERS }) }
       },
     }), 't3-model-picker: provider icon metadata')
   })

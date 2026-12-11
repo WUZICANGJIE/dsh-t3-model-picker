@@ -36,7 +36,7 @@ window.__ModuleLoader__.load({
 
     const h = React.createElement
     const {
-      useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
+      memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
     } = React
 
     /** Dictionary namespace owned by this plugin. */
@@ -53,7 +53,14 @@ window.__ModuleLoader__.load({
     const ICON_STORE_CHARS = 256 * 1024
     const ICON_COUNT = 64
     const ICON_ACCEPT = 'image/png,image/jpeg,image/webp'
+    const ICON_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp'])
     const PNG_URL = 'data:image/png;base64,'
+    const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/u
+    const SLUG_RE = /^[a-z0-9]+(?:[_-][a-z0-9]+)+$/u
+    const SEP_RE = /[_-]+/u
+    const SEP_GLOBAL_RE = /[_-]+/gu
+    const SPACE_RE = /\s+/u
+    const ALIAS_SEP_RE = /[\s_]+/gu
 
     // DSH serves these immutable, content-versioned paths via package exports.
     const BUILTIN_ICONS = new Map(Object.entries({
@@ -84,6 +91,19 @@ window.__ModuleLoader__.load({
 
     /** Score subtracted from a favorite so favorites win near-ties (T3's boost). */
     const FAVORITE_SCORE_BOOST = 24
+
+    const EMPTY_ARRAY = Object.freeze([])
+
+    /** Virtualization thresholds and layout constants for large catalogs. */
+    const VIRTUAL_THRESHOLD = 64
+    const VIRTUAL_OVERSCAN = 8
+    const VIRTUAL_MARGIN = 3
+    const DEFAULT_ROW_HEIGHT = 38
+    const DEFAULT_HEAD_HEIGHT = 23
+    const ROW_GAP = 2
+    const SECTION_GAP = 4
+    const LIST_PADDING_Y = 6
+    const DEFAULT_VIEWPORT_HEIGHT = 264
 
     const EN = {
       'trigger.fallback': 'Select model',
@@ -178,124 +198,158 @@ window.__ModuleLoader__.load({
       return typeof value === 'string' ? value.trim().toLowerCase() : ''
     }
 
+    /** 96-bit ASCII character presence bitmask (codes 32..127) for O(1) rejection. */
+    function asciiMasks(text, target) {
+      let m0 = target[0]
+      let m1 = target[1]
+      let m2 = target[2]
+      for (let i = 0; i < text.length; i += 1) {
+        const c = text.charCodeAt(i)
+        if (c >= 32 && c < 128) {
+          if (c < 64) m0 |= 1 << (c - 32)
+          else if (c < 96) m1 |= 1 << (c - 64)
+          else m2 |= 1 << (c - 96)
+        }
+      }
+      target[0] = m0
+      target[1] = m1
+      target[2] = m2
+    }
+
     /** Subsequence score with first-index, gap, span, and length penalties. */
     function scoreSubsequence(value, query) {
-      if (query === '') return 0
+      const qLen = query.length
+      if (qLen === 0) return 0
+      const vLen = value.length
+      if (vLen < qLen) return null
       let queryIndex = 0
+      let targetCode = query.charCodeAt(0)
       let firstMatchIndex = -1
       let previousMatchIndex = -1
       let gapPenalty = 0
-      for (let valueIndex = 0; valueIndex < value.length; valueIndex += 1) {
-        if (value[valueIndex] !== query[queryIndex]) continue
+      for (let valueIndex = 0; valueIndex < vLen; valueIndex += 1) {
+        if (vLen - valueIndex < qLen - queryIndex) return null
+        if (value.charCodeAt(valueIndex) !== targetCode) continue
         if (firstMatchIndex === -1) firstMatchIndex = valueIndex
         if (previousMatchIndex !== -1) gapPenalty += valueIndex - previousMatchIndex - 1
         previousMatchIndex = valueIndex
         queryIndex += 1
-        if (queryIndex === query.length) {
-          const spanPenalty = valueIndex - firstMatchIndex + 1 - query.length
-          return firstMatchIndex * 2 + gapPenalty * 3 + spanPenalty + lengthPenalty(value, query)
+        if (queryIndex === qLen) {
+          const spanPenalty = valueIndex - firstMatchIndex + 1 - qLen
+          const diff = vLen - qLen
+          return firstMatchIndex * 2 + gapPenalty * 3 + spanPenalty + (diff > 64 ? 64 : diff)
         }
+        targetCode = query.charCodeAt(queryIndex)
       }
       return null
     }
 
-    function lengthPenalty(value, query) {
-      return Math.min(64, Math.max(0, value.length - query.length))
-    }
-
-    function boundaryIndex(value, query, markers) {
-      let best = null
-      for (const marker of markers) {
-        const at = value.indexOf(marker + query)
-        if (at === -1) continue
-        const index = at + marker.length
-        if (best === null || index < best) best = index
+    /**
+     * Score one normalized field against one normalized token.
+     * Returns `[score, matchedSubstring]` packed as an integer: non-negative
+     * score for substring matches, negative `-(score + 1)` for fuzzy matches,
+     * or `NaN` for no match — avoiding object allocations in the hot loop.
+     */
+    function scoreField(value, token, base, allowFuzzy, best) {
+      const first = value.indexOf(token)
+      if (first !== -1) {
+        const diff = value.length - token.length
+        if (first === 0) {
+          if (diff === 0) return base
+          return base + 2 + (diff > 64 ? 64 : diff)
+        }
+        const lenPen = diff > 64 ? 64 : diff
+        let pos = first
+        while (pos !== -1) {
+          const prev = value.charCodeAt(pos - 1)
+          if (prev === 32 || prev === 45 || prev === 95 || prev === 47) {
+            return base + 4 + pos * 2 + lenPen
+          }
+          pos = value.indexOf(token, pos + 1)
+        }
+        return base + 6 + first * 2 + lenPen
       }
-      return best
-    }
-
-    function scoreQueryMatch(input) {
-      const { value, query } = input
-      if (value === '' || query === '') return null
-      if (value === query) return input.exactBase
-      if (value.startsWith(query)) return input.prefixBase + lengthPenalty(value, query)
-      const boundary = boundaryIndex(value, query, [' ', '-', '_', '/'])
-      if (boundary !== null) return input.boundaryBase + boundary * 2 + lengthPenalty(value, query)
-      const includes = value.indexOf(query)
-      if (includes !== -1) return input.includesBase + includes * 2 + lengthPenalty(value, query)
-      if (input.fuzzyBase !== undefined && query.length >= 3) {
-        const fuzzy = scoreSubsequence(value, query)
-        if (fuzzy !== null) return input.fuzzyBase + fuzzy
+      if (allowFuzzy && (best === null || base + 100 < best)) {
+        const fuzzy = scoreSubsequence(value, token)
+        if (fuzzy !== null) return -(base + 100 + fuzzy + 1)
       }
-      return null
+      return NaN
     }
 
-    /** Concatenated searchable text; also the deterministic tie-breaker. */
-    function searchText(row) {
-      return normalize([
-        row.model.name, row.model.description, row.provider, row.providerName,
-      ].filter(value => typeof value === 'string' && value.length > 0).join(' '))
-    }
-
-    /** Tiered tokenized score over the row's searchable fields; null means no match. */
-    function scoreRow(row, query) {
-      const tokens = normalize(query).split(/\s+/).filter(token => token.length > 0)
-      if (tokens.length === 0) return 0
-      const name = normalize(row.model.name)
-      const description = normalize(row.model.description)
-      const provider = normalize(row.provider)
-      const providerName = normalize(row.providerName)
-      const combined = searchText(row)
-      const fields = description === ''
-        ? [name, provider, providerName, combined]
-        : [name, description, provider, providerName, combined]
+    /** Tiered tokenized score over one pre-indexed row; null means no match. */
+    function scoreIndexedRow(row, tokens, qm0, qm1, qm2, isFavorite) {
+      if ((row.m0 & qm0) !== qm0 || (row.m1 & qm1) !== qm1 || (row.m2 & qm2) !== qm2) return null
+      const fields = row.fields
+      const lastIdx = fields.length - 1
+      const combined = fields[lastIdx]
       let score = 0
-      for (const token of tokens) {
+      for (let tIdx = 0; tIdx < tokens.length; tIdx += 1) {
+        const token = tokens[tIdx]
+        const allowFuzzy = token.length >= 3
+        if (!allowFuzzy && combined.indexOf(token) === -1) return null
         let best = null
-        for (let index = 0; index < fields.length; index += 1) {
+        let matchedSubstring = false
+        for (let index = 0; index < lastIdx; index += 1) {
+          const base = index * 10
+          if (best !== null && base >= best) break
           const value = fields[index]
           if (value === '') continue
-          const fieldScore = scoreQueryMatch({
-            value,
-            query: token,
-            exactBase: index * 10,
-            prefixBase: index * 10 + 2,
-            boundaryBase: index * 10 + 4,
-            includesBase: index * 10 + 6,
-            ...(token.length >= 3 ? { fuzzyBase: index * 10 + 100 } : {}),
-          })
-          if (fieldScore !== null && (best === null || fieldScore < best)) best = fieldScore
+          const raw = scoreField(value, token, base, allowFuzzy, best)
+          if (raw !== raw) continue // NaN => no match
+          let fieldScore
+          if (raw < 0) {
+            fieldScore = -raw - 1
+          } else {
+            fieldScore = raw
+            matchedSubstring = true
+          }
+          if (best === null || fieldScore < best) best = fieldScore
+        }
+        // `combined` is individual fields joined by spaces and tokens have no
+        // spaces, so any substring match in `combined` was already beaten by
+        // its source field. Only cross-field fuzzy matching can win here.
+        if (allowFuzzy && !matchedSubstring) {
+          const lastBase = lastIdx * 10
+          if (best === null || lastBase + 100 < best) {
+            const fuzzy = scoreSubsequence(combined, token)
+            if (fuzzy !== null) {
+              const combinedScore = lastBase + 100 + fuzzy
+              if (best === null || combinedScore < best) best = combinedScore
+            }
+          }
         }
         if (best === null) return null
         score += best
       }
-      return row.favorite ? score - FAVORITE_SCORE_BOOST : score
+      return isFavorite ? score - FAVORITE_SCORE_BOOST : score
     }
 
     // ------------------------------------------------------------- shortcuts
 
-    /** Whether this platform renders the Command glyph. */
-    function isCommandPlatform() {
+    /** Whether this platform renders the Command glyph (resolved once per window). */
+    const IS_COMMAND_PLATFORM = (() => {
       const platform = typeof navigator === 'undefined' ? '' : String(navigator.platform ?? '')
       return /mac|iphone|ipad|ipod/i.test(platform)
-    }
+    })()
 
-    /** The Cmd/Ctrl+N label for the Nth (0-based) jump slot. */
-    function jumpLabel(index) {
-      return `${isCommandPlatform() ? '⌘' : 'Ctrl+'}${index + 1}`
-    }
+    /** Precomputed Cmd/Ctrl+1..9 labels. */
+    const JUMP_LABELS = Array.from(
+      { length: JUMP_COUNT },
+      (_, index) => `${IS_COMMAND_PLATFORM ? '⌘' : 'Ctrl+'}${index + 1}`,
+    )
+
+    /** The Cmd/Ctrl+Shift+M label for the open/close chord. */
+    const TOGGLE_LABEL = IS_COMMAND_PLATFORM ? '⌘⇧M' : 'Ctrl+Shift+M'
 
     /** The jump index for a keydown event, or null. */
     function jumpIndexFromEvent(event) {
-      const primary = isCommandPlatform() ? event.metaKey : event.ctrlKey
-      if (!primary || event.shiftKey || event.altKey) return null
-      if (!/^[1-9]$/u.test(event.key)) return null
-      return Number(event.key) - 1
-    }
-
-    /** The Cmd/Ctrl+Shift+M label for the open/close chord. */
-    function toggleLabel() {
-      return isCommandPlatform() ? '⌘⇧M' : 'Ctrl+Shift+M'
+      if (event.shiftKey || event.altKey) return null
+      const primary = IS_COMMAND_PLATFORM ? event.metaKey : event.ctrlKey
+      if (!primary) return null
+      const key = event.key
+      if (typeof key !== 'string' || key.length !== 1) return null
+      const code = key.charCodeAt(0)
+      return code >= 49 && code <= 57 ? code - 49 : null
     }
 
     /**
@@ -305,9 +359,10 @@ window.__ModuleLoader__.load({
      * binding in the composer working.
      */
     function isToggleChord(event) {
-      const primary = isCommandPlatform() ? event.metaKey : event.ctrlKey
-      if (!primary || !event.shiftKey || event.altKey || event.repeat) return false
-      return event.code === 'KeyM' || String(event.key).toLowerCase() === 'm'
+      if (!event.shiftKey || event.altKey || event.repeat) return false
+      const primary = IS_COMMAND_PLATFORM ? event.metaKey : event.ctrlKey
+      if (!primary) return false
+      return event.code === 'KeyM' || (typeof event.key === 'string' && event.key.toLowerCase() === 'm')
     }
 
     // ----------------------------------------------------------- toggle chord
@@ -320,8 +375,8 @@ window.__ModuleLoader__.load({
     /**
      * The mounted pickers, in mount order. The chord is document-wide and the
      * card has to answer it while closed, so one listener in `apply` serves
-     * every seat; the seat that takes the keystroke is the last mounted one
-     * still on screen and not locked.
+     * every seat; the seat that takes the keystroke is an already-open enabled
+     * seat if any, else the last mounted one still on screen and not locked.
      */
     const mountedPickers = new Set()
 
@@ -329,7 +384,9 @@ window.__ModuleLoader__.load({
     function toggleTarget() {
       let target = null
       for (const picker of mountedPickers) {
-        if (picker.enabled()) target = picker
+        if (!picker.enabled()) continue
+        if (picker.isOpen()) return picker
+        target = picker
       }
       return target
     }
@@ -377,19 +434,32 @@ window.__ModuleLoader__.load({
         if (raw === null) return []
         const parsed = JSON.parse(raw)
         if (!Array.isArray(parsed)) return []
-        return parsed
-          .filter(entry => entry !== null && typeof entry === 'object'
-            && typeof entry.provider === 'string' && typeof entry.model === 'string')
-          .map(entry => ({ provider: entry.provider, model: entry.model }))
+        const list = []
+        for (let i = 0; i < parsed.length; i += 1) {
+          const entry = parsed[i]
+          if (entry !== null && typeof entry === 'object'
+            && typeof entry.provider === 'string' && typeof entry.model === 'string') {
+            list.push({ provider: entry.provider, model: entry.model })
+          }
+        }
+        return list
       } catch (error) {
         console.warn('[t3-model-picker] favorites were not readable:', error)
         return []
       }
     }
 
+    function makeFavoritesSnapshot(list) {
+      const keys = new Set()
+      for (let i = 0; i < list.length; i += 1) {
+        keys.add(`${list[i].provider}\u0000${list[i].model}`)
+      }
+      return { list, keys }
+    }
+
     /** Favorites as one subscribable value, persisted to localStorage per toggle. */
     function createFavoritesStore() {
-      let value = readFavorites()
+      let value = makeFavoritesSnapshot(readFavorites())
       const listeners = new Set()
       return {
         getSnapshot: () => value,
@@ -403,12 +473,13 @@ window.__ModuleLoader__.load({
          * @param model - the provider-owned model id.
          */
         toggle(provider, model) {
-          const present = value.some(entry => entry.provider === provider && entry.model === model)
-          value = present
-            ? value.filter(entry => !(entry.provider === provider && entry.model === model))
-            : [...value, { provider, model }]
+          const key = `${provider}\u0000${model}`
+          const nextList = value.keys.has(key)
+            ? value.list.filter(entry => !(entry.provider === provider && entry.model === model))
+            : [...value.list, { provider, model }]
+          value = makeFavoritesSnapshot(nextList)
           try {
-            window.localStorage.setItem(FAVORITES_KEY, JSON.stringify(value))
+            window.localStorage.setItem(FAVORITES_KEY, JSON.stringify(nextList))
           } catch (error) {
             console.warn('[t3-model-picker] favorites were not persisted:', error)
           }
@@ -418,6 +489,15 @@ window.__ModuleLoader__.load({
     }
 
     // --------------------------------------------------------- provider icons
+
+    function mapsEqual(left, right) {
+      if (left === right) return true
+      if (left.size !== right.size) return false
+      for (const [key, val] of left) {
+        if (!right.has(key) || right.get(key) !== val) return false
+      }
+      return true
+    }
 
     class IconError extends Error {}
 
@@ -439,7 +519,7 @@ window.__ModuleLoader__.load({
           if (marker === 0xda || marker === 0xd9 || p + 2 > end) return null
           const size = v.getUint16(p)
           if (size < 2 || size > end - p) return null
-          if (marker >= 0xc0 && marker <= 0xcf && ![0xc4, 0xc8, 0xcc].includes(marker)) {
+          if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
             return size < 8 ? null : { type: 'image/jpeg', w: v.getUint16(p + 5), h: v.getUint16(p + 3) }
           }
           p += size
@@ -473,15 +553,17 @@ window.__ModuleLoader__.load({
     function isStoredIcon(url) {
       if (typeof url !== 'string' || url.length > ICON_URL_CHARS || !url.startsWith(PNG_URL)) return false
       const encoded = url.slice(PNG_URL.length)
-      if (encoded.length < 60 || encoded.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/u.test(encoded)) return false
-      const bytes = Uint8Array.from(window.atob(encoded.slice(0, 32)), c => c.charCodeAt(0))
+      if (encoded.length < 60 || encoded.length % 4 !== 0 || !BASE64_RE.test(encoded)) return false
+      const decoded = window.atob(encoded.slice(0, 32))
+      const bytes = new Uint8Array(decoded.length)
+      for (let i = 0; i < decoded.length; i += 1) bytes[i] = decoded.charCodeAt(i)
       const header = rasterHeader(bytes)
       return header?.type === 'image/png' && header.w === ICON_SIDE && header.h === ICON_SIDE
     }
 
     async function makeProviderIcon(file) {
       if (file.size > ICON_INPUT_BYTES) throw new IconError('icon.size')
-      if (file.type && !ICON_ACCEPT.split(',').includes(file.type)) throw new IconError('icon.format')
+      if (file.type && !ICON_TYPES.has(file.type)) throw new IconError('icon.format')
       const bytes = new Uint8Array(await file.arrayBuffer())
       const header = rasterHeader(bytes)
       if (!header || (file.type && file.type !== header.type)) throw new IconError('icon.format')
@@ -510,7 +592,8 @@ window.__ModuleLoader__.load({
       let entries
       try { entries = JSON.parse(raw) } catch { return icons }
       if (!Array.isArray(entries) || entries.length > ICON_COUNT) return icons
-      for (const pair of entries) {
+      for (let i = 0; i < entries.length; i += 1) {
+        const pair = entries[i]
         if (Array.isArray(pair) && pair.length === 2 && typeof pair[0] === 'string' && isStoredIcon(pair[1])) {
           icons.set(pair[0], pair[1])
         }
@@ -523,11 +606,16 @@ window.__ModuleLoader__.load({
       let value = new Map()
       try { value = read() } catch { /* Storage may be unavailable. Keep the initials. */ }
       const listeners = new Set()
-      const publish = next => { value = next; for (const listener of listeners) listener() }
+      const publish = next => { value = next; for (const listener of [...listeners]) listener() }
       return {
         getSnapshot: () => value,
         subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
-        refresh() { try { publish(read()) } catch { /* Keep the last readable snapshot. */ } },
+        refresh() {
+          try {
+            const next = read()
+            if (!mapsEqual(value, next)) publish(next)
+          } catch { /* Keep the last readable snapshot. */ }
+        },
         set(provider, url) {
           try {
             const next = read() // Preserve icons changed in another tab since we mounted.
@@ -548,7 +636,11 @@ window.__ModuleLoader__.load({
       let value = new Map()
       let request
       const listeners = new Set()
-      const publish = next => { value = next; for (const listener of listeners) listener() }
+      const publish = next => {
+        if (mapsEqual(value, next)) return
+        value = next
+        for (const listener of [...listeners]) listener()
+      }
       const load = () => {
         if (request !== undefined || typeof window.fetch !== 'function') return
         const controller = new AbortController()
@@ -559,8 +651,15 @@ window.__ModuleLoader__.load({
           const entries = await response.json()
           if (!Array.isArray(entries)) throw new Error('Invalid provider icon hints')
           if (request !== controller) return
-          publish(new Map(entries.filter(pair => Array.isArray(pair) && pair.length === 2
-            && typeof pair[0] === 'string' && BUILTIN_ICONS.has(pair[1]))))
+          const next = new Map()
+          for (let i = 0; i < entries.length; i += 1) {
+            const pair = entries[i]
+            if (Array.isArray(pair) && pair.length === 2
+              && typeof pair[0] === 'string' && BUILTIN_ICONS.has(pair[1])) {
+              next.set(pair[0], pair[1])
+            }
+          }
+          publish(next)
         }
         void read().catch(() => { if (request === controller) request = undefined })
       }
@@ -571,7 +670,7 @@ window.__ModuleLoader__.load({
         load,
         refresh(clear = false) {
           cancel()
-          if (clear) publish(new Map())
+          if (clear && value.size > 0) publish(new Map())
           load()
         },
         dispose: cancel,
@@ -587,10 +686,10 @@ window.__ModuleLoader__.load({
      * keeps the last successful answer on screen during a refresh.
      *
      * @param remote - the client remote service.
-     * @returns a snapshot store of `{ providers }`; null until the first successful read.
+     * @returns a snapshot store of `Set<string> | null`; null until the first successful read.
      */
     function createRoutableStore(remote) {
-      let value = { providers: null }
+      let value = null
       const listeners = new Set()
       let inflight
       const publish = (next) => {
@@ -603,7 +702,15 @@ window.__ModuleLoader__.load({
           .then(() => remote.session.modelCatalog())
           .then((response) => {
             if (!response.ok) throw new Error(`${response.error.code}: ${response.error.message}`)
-            publish({ providers: [...response.value.routableProviders] })
+            const nextSet = new Set(response.value.routableProviders)
+            if (value !== null && value.size === nextSet.size) {
+              let same = true
+              for (const id of nextSet) {
+                if (!value.has(id)) { same = false; break }
+              }
+              if (same) return
+            }
+            publish(nextSet)
           })
           .catch((error) => {
             console.warn('[t3-model-picker] provider availability unavailable:', error)
@@ -623,7 +730,7 @@ window.__ModuleLoader__.load({
 
     // ------------------------------------------------------------------ icons
 
-    function icon(children, props) {
+    function makeIcon(children, props) {
       return h('svg', {
         viewBox: '0 0 24 24',
         width: 16,
@@ -639,40 +746,42 @@ window.__ModuleLoader__.load({
       }, children)
     }
 
-    function SearchIcon(props) {
-      return icon([h('circle', { cx: 11, cy: 11, r: 8, key: 'c' }), h('path', { d: 'm21 21-4.3-4.3', key: 'p' })], props)
-    }
-
-    function ChevronDownIcon(props) {
-      return icon(h('path', { d: 'm6 9 6 6 6-6' }), props)
-    }
-
-    function ChevronRightIcon(props) {
-      return icon(h('path', { d: 'm9 18 6-6-6-6' }), props)
-    }
-
-    function CheckIcon(props) {
-      return icon(h('path', { d: 'M20 6 9 17l-5-5' }), props)
-    }
-
-    function StarIcon(props) {
+    function makeStarIcon(filled, className) {
       return h('svg', {
         viewBox: '0 0 24 24',
         width: 16,
         height: 16,
-        fill: props.filled === true ? 'currentColor' : 'none',
+        fill: filled ? 'currentColor' : 'none',
         stroke: 'currentColor',
         strokeWidth: 2,
         strokeLinecap: 'round',
         strokeLinejoin: 'round',
         'aria-hidden': true,
         focusable: false,
-        className: props.className,
+        className,
       }, h('polygon', {
         points: '12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2',
       }))
     }
 
+    // Constant icon elements so React short-circuits reconciliation by identity.
+    const SEARCH_ICON_EL = makeIcon(
+      [h('circle', { cx: 11, cy: 11, r: 8, key: 'c' }), h('path', { d: 'm21 21-4.3-4.3', key: 'p' })],
+      { className: 't3mp-search-icon' },
+    )
+    const CHEVRON_DOWN_PATH = h('path', { d: 'm6 9 6 6 6-6' })
+    const CHEVRON_RIGHT_PATH = h('path', { d: 'm9 18 6-6-6-6' })
+    const CHEVRON_FALLBACK_EL = makeIcon(CHEVRON_DOWN_PATH, { className: 't3mp-trigger-fallback' })
+    const CHEVRON_CLOSED_EL = makeIcon(CHEVRON_DOWN_PATH, { className: 't3mp-chevron' })
+    const CHEVRON_OPEN_EL = makeIcon(CHEVRON_DOWN_PATH, { className: 't3mp-chevron t3mp-chevron-open' })
+    const EFFORT_CHEVRON_EL = makeIcon(CHEVRON_RIGHT_PATH, { className: 't3mp-effort-chevron' })
+    const BACK_CHEVRON_EL = makeIcon(CHEVRON_RIGHT_PATH, { className: 't3mp-back-icon' })
+    const ROW_CHECK_EL = makeIcon(h('path', { d: 'M20 6 9 17l-5-5' }), { className: 't3mp-check' })
+    const ROW_STAR_ON_EL = makeStarIcon(true, 't3mp-star-icon')
+    const ROW_STAR_OFF_EL = makeStarIcon(false, 't3mp-star-icon')
+    const RAIL_STAR_EL = makeStarIcon(true, 't3mp-rail-icon')
+
+    const initialsCache = new Map()
     /**
      * T3's provider glyph fallback: up to two initials of the display name,
      * tinted by a per-provider accent derived from the provider id.
@@ -680,74 +789,147 @@ window.__ModuleLoader__.load({
      * @returns the initials.
      */
     function initialsOf(name) {
-      const words = String(name ?? '').replace(/[_-]+/gu, ' ').split(/\s+/u).filter(Boolean)
-      if (words.length === 0) return '?'
-      if (words.length === 1) return Array.from(words[0]).slice(0, 2).join('').toUpperCase()
-      return words.slice(0, 2).map(word => Array.from(word)[0] ?? '').join('').toUpperCase()
+      const key = String(name ?? '')
+      const cached = initialsCache.get(key)
+      if (cached !== undefined) return cached
+      const words = key.replace(SEP_GLOBAL_RE, ' ').split(SPACE_RE).filter(Boolean)
+      let result
+      if (words.length === 0) result = '?'
+      else if (words.length === 1) result = Array.from(words[0]).slice(0, 2).join('').toUpperCase()
+      else result = words.slice(0, 2).map(word => Array.from(word)[0] ?? '').join('').toUpperCase()
+      if (initialsCache.size >= 512) initialsCache.clear()
+      initialsCache.set(key, result)
+      return result
     }
 
+    const displayNameCache = new Map()
     /** A slug-shaped provider name (`command-code`, `opencode_go`) as words. */
     function displayProviderName(name) {
       const value = String(name ?? '')
-      if (!/^[a-z0-9]+(?:[_-][a-z0-9]+)*$/u.test(value) || !/[_-]/u.test(value)) return value
-      return value
-        .split(/[_-]+/u)
-        .map(word => word.charAt(0).toUpperCase() + word.slice(1))
-        .join(' ')
+      const cached = displayNameCache.get(value)
+      if (cached !== undefined) return cached
+      const result = SLUG_RE.test(value)
+        ? value.split(SEP_RE).map(word => word.charAt(0).toUpperCase() + word.slice(1)).join(' ')
+        : value
+      if (displayNameCache.size >= 512) displayNameCache.clear()
+      displayNameCache.set(value, result)
+      return result
     }
 
     const ACCENTS = ['#e06c75', '#61afef', '#98c379', '#e5c07b', '#c678dd', '#56b6c2', '#d19a66', '#7f9cf5']
+    const ACCENT_STYLES = ACCENTS.map(color => Object.freeze({ '--t3mp-accent': color }))
 
-    /** A stable accent color for one provider id. */
-    function accentOf(providerId) {
+    /** A stable accent style object for one provider id. */
+    function accentStyleOf(providerId) {
       let hash = 0
       for (let index = 0; index < providerId.length; index += 1) {
         hash = (hash * 31 + providerId.charCodeAt(index)) >>> 0
       }
-      return ACCENTS[hash % ACCENTS.length]
+      return ACCENT_STYLES[hash % ACCENTS.length]
+    }
+
+    const resolvedBuiltinIcons = new Map()
+    function resolveBuiltinAsset(icon) {
+      if (!icon) return undefined
+      const cached = resolvedBuiltinIcons.get(icon)
+      if (cached !== undefined) return cached
+      const asset = BUILTIN_ICONS.get(icon)
+      if (asset === undefined) return undefined
+      const files = Array.isArray(asset) ? asset : [asset]
+      const urls = Object.freeze(files.map(
+        file => require.asset(`plugins/@wuzicangjie/dsh-t3-model-picker/assets/provider-icons/${file}`),
+      ))
+      const resolved = Object.freeze({ icon, urls })
+      resolvedBuiltinIcons.set(icon, resolved)
+      return resolved
+    }
+
+    function iconAlias(text) {
+      return ICON_ALIASES.get(text.trim().toLowerCase().replace(ALIAS_SEP_RE, '-'))
     }
 
     function builtinIcon(providerId, name, brand) {
-      const alias = text => ICON_ALIASES.get(text.trim().toLowerCase().replace(/[\s_]+/gu, '-'))
       // A cloud hostname beats a display label, but a loopback endpoint can
       // belong to a named local gateway such as Radiance with its own mark.
       const icon = brand && brand !== 'local-inference'
-        ? brand : alias(providerId) ?? alias(name) ?? brand
-      const asset = BUILTIN_ICONS.get(icon)
-      return asset && {
-        icon,
-        urls: [].concat(asset).map(file => require.asset(`plugins/@wuzicangjie/dsh-t3-model-picker/assets/provider-icons/${file}`)),
-      }
+        ? brand : iconAlias(providerId) ?? iconAlias(name) ?? brand
+      return resolveBuiltinAsset(icon)
     }
 
-    function ProviderGlyph({ providerId, name, className, image, builtin }) {
+    const ProviderGlyph = memo(function ProviderGlyph({
+      providerId, name, className, image, builtin, accentStyle, initials,
+    }) {
       const [brokenImage, setBrokenImage] = useState(null)
-      const [brokenBuiltins, setBrokenBuiltins] = useState([])
+      const [brokenBuiltins, setBrokenBuiltins] = useState(null)
+      const onCustomError = useCallback((event) => {
+        const src = event.currentTarget.getAttribute('src')
+        if (src) setBrokenImage(src)
+      }, [])
+      const onBuiltinError = useCallback((event) => {
+        const src = event.currentTarget.getAttribute('src')
+        if (!src) return
+        setBrokenBuiltins(prev => {
+          const same = prev !== null && prev.id === providerId
+          if (same && prev.srcs.has(src)) return prev
+          const next = new Set(same ? prev.srcs : undefined)
+          next.add(src)
+          return { id: providerId, srcs: next }
+        })
+      }, [providerId])
+
       const custom = image && image !== brokenImage
-      const sources = custom ? [image] : (builtin?.urls ?? []).filter(src => !brokenBuiltins.includes(src))
-      const unframed = !custom && sources.length > 0
+      let content
+      let unframed = false
+      if (custom) {
+        content = h('img', {
+          key: image, src: image, alt: '', draggable: false, decoding: 'async',
+          onError: onCustomError,
+        })
+      } else {
+        const rawUrls = builtin?.urls
+        const brokenSet = brokenBuiltins !== null && brokenBuiltins.id === providerId ? brokenBuiltins.srcs : null
+        const sources = rawUrls === undefined
+          ? EMPTY_ARRAY
+          : brokenSet === null
+            ? rawUrls
+            : rawUrls.filter(src => !brokenSet.has(src))
+        if (sources.length > 0) {
+          unframed = true
+          content = sources.length === 1
+            ? h('img', {
+              key: sources[0], src: sources[0], alt: '', draggable: false, decoding: 'async',
+              onError: onBuiltinError,
+            })
+            : [
+              h('img', {
+                key: sources[0], src: sources[0], alt: '', draggable: false, decoding: 'async',
+                'data-t3mp-icon-theme': 'light',
+                onError: onBuiltinError,
+              }),
+              h('img', {
+                key: sources[1], src: sources[1], alt: '', draggable: false, decoding: 'async',
+                'data-t3mp-icon-theme': 'dark',
+                onError: onBuiltinError,
+              }),
+            ]
+        } else {
+          content = initials ?? initialsOf(name)
+        }
+      }
+
       return h('span', {
         className,
         'data-t3mp-glyph': providerId,
         'data-t3mp-unframed': unframed ? '' : undefined,
         'data-t3mp-mark': unframed ? builtin.icon : undefined,
         'aria-hidden': true,
-        style: { '--t3mp-accent': accentOf(providerId) },
-      }, sources.length > 0
-        ? sources.map((src, index) => h('img', {
-          key: src, src, alt: '', draggable: false,
-          'data-t3mp-icon-theme': sources.length === 2 ? (index === 0 ? 'light' : 'dark') : undefined,
-          onError: () => {
-            if (custom) setBrokenImage(src)
-            else setBrokenBuiltins(broken => [...broken, src])
-          },
-        }))
-        : initialsOf(name))
-    }
+        style: unframed ? undefined : (accentStyle ?? accentStyleOf(providerId)),
+      }, content)
+    })
 
     // Keyed by provider: a late decode after changing panes or closing the
     // picker must not change any provider or return focus to a stale button.
-    function ProviderIconEditor({ provider, custom, store, choosing, t }) {
+    const ProviderIconEditor = memo(function ProviderIconEditor({ provider, custom, store, choosing, t }) {
       const changeRef = useRef(null)
       const fileRef = useRef(null)
       const revision = useRef(0)
@@ -803,15 +985,165 @@ window.__ModuleLoader__.load({
           'data-t3mp-icon-status': '', role: notice.error ? 'alert' : 'status',
         }, t(notice.key)) : null,
       )
-    }
+    })
 
     // ------------------------------------------------------------------ store
 
-    /** Subscribe a component to one snapshot store. */
+    /** Subscribe a component to one snapshot store (preserves `this` binding for host stores). */
     function useSnapshot(store) {
       const subscribe = useCallback(listener => store.subscribe(listener), [store])
       const getSnapshot = useCallback(() => store.getSnapshot(), [store])
       return useSyncExternalStore(subscribe, getSnapshot)
+    }
+
+    // -------------------------------------------------------- catalog helpers
+
+    /** Build lightweight catalog structures once per `groups` reference; search/map indices are lazy. */
+    function buildCatalogIndex(groups) {
+      const allRows = []
+      const rowsByProvider = new Map()
+      const providers = []
+      const providerMetaById = new Map()
+      let flatIndex = 0
+
+      for (let groupIndex = 0; groupIndex < groups.length; groupIndex += 1) {
+        const group = groups[groupIndex]
+        const provider = group.id
+        const providerName = displayProviderName(group.name)
+        const initials = initialsOf(providerName)
+        const accentStyle = accentStyleOf(provider)
+        const meta = { id: provider, name: providerName, initials, accentStyle }
+        providers.push(meta)
+        providerMetaById.set(provider, meta)
+
+        const models = group.models
+        const groupRows = new Array(models.length)
+        for (let modelIndex = 0; modelIndex < models.length; modelIndex += 1) {
+          const model = models[modelIndex]
+          const key = `${provider}\u0000${model.id}`
+          const ariaBase = model.name && providerName
+            ? `${model.name} · ${providerName}`
+            : (model.name || providerName)
+          const row = {
+            key,
+            provider,
+            providerName,
+            model,
+            groupIndex,
+            modelIndex,
+            flatIndex,
+            ariaBase,
+            fields: null,
+            m0: 0,
+            m1: 0,
+            m2: 0,
+          }
+          flatIndex += 1
+          allRows.push(row)
+          groupRows[modelIndex] = row
+        }
+        rowsByProvider.set(provider, groupRows)
+      }
+
+      return {
+        allRows,
+        rowsByProvider,
+        providers,
+        providerMetaById,
+        rowByKey: null,
+        searchReady: false,
+      }
+    }
+
+    const catalogIndexCache = new WeakMap()
+    function getCatalogIndex(groups) {
+      let index = catalogIndexCache.get(groups)
+      if (index === undefined) {
+        index = buildCatalogIndex(groups)
+        catalogIndexCache.set(groups, index)
+      }
+      return index
+    }
+
+    function ensureRowByKey(index) {
+      if (index.rowByKey !== null) return index.rowByKey
+      const map = new Map()
+      const rows = index.allRows
+      for (let i = 0; i < rows.length; i += 1) map.set(rows[i].key, rows[i])
+      index.rowByKey = map
+      return map
+    }
+
+    function ensureSearchIndex(index) {
+      if (index.searchReady) return
+      const rows = index.allRows
+      const maskScratch = [0, 0, 0]
+      let lastProvider = null
+      let providerNorm = ''
+      let providerNameNorm = ''
+      for (let i = 0; i < rows.length; i += 1) {
+        const row = rows[i]
+        if (row.provider !== lastProvider) {
+          lastProvider = row.provider
+          providerNorm = normalize(row.provider)
+          providerNameNorm = normalize(row.providerName)
+        }
+        const { model, provider, providerName } = row
+        const nameNorm = normalize(model.name)
+        const descNorm = normalize(model.description)
+        let combinedRaw = ''
+        if (typeof model.name === 'string' && model.name.length > 0) combinedRaw = model.name
+        if (typeof model.description === 'string' && model.description.length > 0) {
+          combinedRaw = combinedRaw ? `${combinedRaw} ${model.description}` : model.description
+        }
+        if (typeof provider === 'string' && provider.length > 0) {
+          combinedRaw = combinedRaw ? `${combinedRaw} ${provider}` : provider
+        }
+        if (providerName.length > 0) {
+          combinedRaw = combinedRaw ? `${combinedRaw} ${providerName}` : providerName
+        }
+        const combined = normalize(combinedRaw)
+        row.fields = descNorm === ''
+          ? [nameNorm, providerNorm, providerNameNorm, combined]
+          : [nameNorm, descNorm, providerNorm, providerNameNorm, combined]
+        maskScratch[0] = 0
+        maskScratch[1] = 0
+        maskScratch[2] = 0
+        asciiMasks(combined, maskScratch)
+        row.m0 = maskScratch[0]
+        row.m1 = maskScratch[1]
+        row.m2 = maskScratch[2]
+      }
+      index.searchReady = true
+    }
+
+    /** Find the current model and display provider name directly without indexing the full catalog. */
+    function findCurrentEntry(groups, current) {
+      if (current === null) return null
+      for (let i = 0; i < groups.length; i += 1) {
+        const group = groups[i]
+        if (group.id !== current.provider) continue
+        const models = group.models
+        for (let j = 0; j < models.length; j += 1) {
+          if (models[j].id === current.model) {
+            return { model: models[j], providerName: displayProviderName(group.name) }
+          }
+        }
+        return null
+      }
+      return null
+    }
+
+    /** Binary search largest index `i` in `0..count-1` with `offsets[i] <= target`. */
+    function findOffsetIndex(offsets, count, target) {
+      let lo = 0
+      let hi = count - 1
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1
+        if (offsets[mid] <= target) lo = mid
+        else hi = mid - 1
+      }
+      return lo
     }
 
     // ------------------------------------------------------------------- view
@@ -823,77 +1155,1074 @@ window.__ModuleLoader__.load({
     const FAVORITES_PANE = Symbol('favorites')
     const EFFORT_PANE = Symbol('effort')
 
+    const ModelRow = memo(function ModelRow({
+      row, index, isFavorite, isSelected, unavailable, jumpLabelText, disabled,
+      image, builtin, accentStyle, initials, unavailableText, favLabel, shortcutTitle,
+    }) {
+      const ariaLabel = unavailable
+        ? (row.ariaBase ? `${row.ariaBase} · ${unavailableText}` : unavailableText)
+        : row.ariaBase
+      return h('button', {
+        type: 'button',
+        role: 'menuitemradio',
+        'aria-label': ariaLabel,
+        'aria-checked': isSelected,
+        'aria-disabled': disabled || undefined,
+        'data-t3mp-row': '',
+        'data-t3mp-index': index,
+        className: disabled ? 't3mp-row t3mp-row-disabled' : 't3mp-row',
+        disabled,
+      },
+        h('span', { className: 't3mp-row-main' },
+          h('span', { className: 't3mp-row-title' },
+            h(ProviderGlyph, {
+              providerId: row.provider,
+              name: row.providerName,
+              className: 't3mp-row-glyph',
+              image,
+              builtin,
+              accentStyle,
+              initials,
+            }),
+            h('span', { className: 't3mp-row-name' }, row.model.name),
+            unavailable ? h('span', { className: 't3mp-badge' }, unavailableText) : null,
+          ),
+        ),
+        h('span', { className: 't3mp-row-end' },
+          isSelected ? ROW_CHECK_EL : null,
+          jumpLabelText !== undefined
+            ? h('kbd', { className: 't3mp-kbd', title: shortcutTitle }, jumpLabelText)
+            : null,
+          h('span', {
+            role: 'button',
+            tabIndex: -1,
+            className: isFavorite ? 't3mp-star t3mp-star-on' : 't3mp-star',
+            'aria-label': favLabel,
+            'aria-pressed': isFavorite,
+            title: favLabel,
+          }, isFavorite ? ROW_STAR_ON_EL : ROW_STAR_OFF_EL),
+        ),
+      )
+    })
+
+    const EffortRow = memo(function EffortRow({ choice, index, isSelected, jumpLabelText, disabled }) {
+      return h('button', {
+        type: 'button',
+        role: 'menuitemradio',
+        'aria-checked': isSelected,
+        'data-t3mp-row': '',
+        'data-t3mp-index': index,
+        className: 't3mp-row',
+        disabled,
+      },
+        h('span', { className: 't3mp-row-main' },
+          h('span', { className: 't3mp-row-title' },
+            h('span', { className: 't3mp-row-name' }, choice.label),
+          ),
+        ),
+        h('span', { className: 't3mp-row-end' },
+          isSelected ? ROW_CHECK_EL : null,
+          jumpLabelText !== undefined ? h('kbd', { className: 't3mp-kbd' }, jumpLabelText) : null,
+        ),
+      )
+    })
+
+    const SectionHead = memo(function SectionHead({
+      sectionId, name, unavailable, image, builtin, accentStyle, initials, unavailableText,
+    }) {
+      return h('div', { className: 't3mp-section-head' },
+        h(ProviderGlyph, {
+          providerId: sectionId,
+          name,
+          className: 't3mp-section-glyph',
+          image,
+          builtin,
+          accentStyle,
+          initials,
+        }),
+        h('span', { className: 't3mp-section-name' }, name),
+        unavailable ? h('span', { className: 't3mp-badge' }, unavailableText) : null,
+      )
+    })
+
     /**
-     * The composer's model seat: trigger plus, while open, the T3-shaped card.
-     * @param props - owner share (`locked`), the injected face, and the `t` seat.
-     * @returns the seated control.
+     * The portaled picker card, mounted ONLY while open so closed seats carry
+     * zero search/index/DOM/listener overhead.
      */
-    function ModelPicker({
-      locked, available, directory, load, select, favorites, providerIcons, providerBrands, routable, t,
+    function ModelPickerPanel({
+      initialPane, state, currentEntry, reasoning, effortLabel, effortContext,
+      favorites, providerIcons, providerBrands, routable,
+      triggerRef, panelRef, choosingIcon, lastActionRef,
+      reload, close, chooseModel, chooseEffort, t,
     }) {
       const iconMap = useSnapshot(providerIcons)
       const brands = useSnapshot(providerBrands)
-      const glyph = (providerId, name, className) => h(ProviderGlyph, {
-        providerId, name, className, image: iconMap.get(providerId),
-        builtin: builtinIcon(providerId, name, brands.get(providerId)),
-      })
-      const choosingIcon = useRef(false)
+      const routableSet = useSnapshot(routable)
+      const favSnap = useSnapshot(favorites)
+
+      const [pane, setPane] = useState(initialPane)
+      const [query, setQuery] = useState('')
+      const [showInitialLoading, setShowInitialLoading] = useState(false)
+      // Captured once on panel mount so renders never read synchronous layout.
+      const [hasLayout] = useState(() => (triggerRef.current?.offsetHeight ?? 0) > 0)
+      const [metrics, setMetrics] = useState(() => ({
+        rowHeight: DEFAULT_ROW_HEIGHT,
+        headHeight: DEFAULT_HEAD_HEIGHT,
+      }))
+      const [virtualRange, setVirtualRange] = useState(() => ({
+        start: 0,
+        end: Math.ceil(DEFAULT_VIEWPORT_HEIGHT / (DEFAULT_ROW_HEIGHT + ROW_GAP)) + VIRTUAL_OVERSCAN,
+      }))
+
+      const searchRef = useRef(null)
+      const railRef = useRef(null)
+      const listRef = useRef(null)
+      const rowNodesRef = useRef(new Map())
+      const activeRowRef = useRef(null)
+      const highlightedNodeRef = useRef(null)
+      const rowMeasuredRef = useRef(false)
+      const headMeasuredRef = useRef(false)
+      const virtualRangeRef = useRef(virtualRange)
+      virtualRangeRef.current = virtualRange
+
+      const groups = state.groups
+      const current = state.current
+      const favoriteKeys = favSnap.keys
+      const routableKnown = routableSet !== null
+
+      const catalogIndex = useMemo(() => getCatalogIndex(groups), [groups])
+
+      const providerBuiltins = useMemo(() => {
+        const map = new Map()
+        const providers = catalogIndex.providers
+        for (let i = 0; i < providers.length; i += 1) {
+          const p = providers[i]
+          map.set(p.id, builtinIcon(p.id, p.name, brands.get(p.id)))
+        }
+        return map
+      }, [catalogIndex.providers, brands])
+
+      const normalizedQuery = normalize(query)
+      const searching = normalizedQuery.length > 0
+      const effortPane = pane === EFFORT_PANE
+
+      /** The rows the results column shows, plus whether they carry provider headings. */
+      const listed = useMemo(() => {
+        if (effortPane) {
+          return { grouped: false, sections: EMPTY_ARRAY, rows: EMPTY_ARRAY }
+        }
+        if (searching) {
+          ensureSearchIndex(catalogIndex)
+          const tokens = normalizedQuery.split(SPACE_RE)
+          const qMasks = [0, 0, 0]
+          for (let i = 0; i < tokens.length; i += 1) asciiMasks(tokens[i], qMasks)
+          const [qm0, qm1, qm2] = qMasks
+          const allRows = catalogIndex.allRows
+          const scored = []
+          for (let i = 0; i < allRows.length; i += 1) {
+            const row = allRows[i]
+            const isFav = favoriteKeys.has(row.key)
+            const score = scoreIndexedRow(row, tokens, qm0, qm1, qm2, isFav)
+            if (score !== null) scored.push({ row, score, isFav })
+          }
+          scored.sort((left, right) => {
+            if (left.score !== right.score) return left.score - right.score
+            if (left.isFav !== right.isFav) return left.isFav ? -1 : 1
+            return left.row.flatIndex - right.row.flatIndex
+          })
+          const sections = []
+          const byProvider = new Map()
+          const rows = new Array(scored.length)
+          for (let i = 0; i < scored.length; i += 1) {
+            const row = scored[i].row
+            rows[i] = row
+            let section = byProvider.get(row.provider)
+            if (section === undefined) {
+              section = { id: row.provider, name: row.providerName, items: [] }
+              byProvider.set(row.provider, section)
+              sections.push(section)
+            }
+            section.items.push({ row, index: i })
+          }
+          return { grouped: true, sections, rows }
+        }
+        if (pane === FAVORITES_PANE) {
+          if (favoriteKeys.size === 0) {
+            return { grouped: false, sections: EMPTY_ARRAY, rows: EMPTY_ARRAY }
+          }
+          const allRows = catalogIndex.allRows
+          let rows
+          if (favoriteKeys.size * 4 < allRows.length) {
+            const rowByKey = ensureRowByKey(catalogIndex)
+            rows = []
+            for (const key of favoriteKeys) {
+              const row = rowByKey.get(key)
+              if (row !== undefined) rows.push(row)
+            }
+            if (rows.length > 1) rows.sort((a, b) => a.flatIndex - b.flatIndex)
+          } else {
+            rows = []
+            for (let i = 0; i < allRows.length; i += 1) {
+              const row = allRows[i]
+              if (favoriteKeys.has(row.key)) rows.push(row)
+            }
+          }
+          return { grouped: false, sections: EMPTY_ARRAY, rows }
+        }
+        const groupRows = catalogIndex.rowsByProvider.get(pane) ?? EMPTY_ARRAY
+        if (favoriteKeys.size === 0 || groupRows.length <= 1) {
+          return { grouped: false, sections: EMPTY_ARRAY, rows: groupRows }
+        }
+        // Single-pass stable partition: favorites first, then non-favorites.
+        let favs = null
+        let rest = null
+        for (let i = 0; i < groupRows.length; i += 1) {
+          const row = groupRows[i]
+          if (favoriteKeys.has(row.key)) {
+            if (favs === null) {
+              favs = [row]
+              if (i > 0) rest = groupRows.slice(0, i)
+            } else {
+              favs.push(row)
+            }
+          } else if (favs !== null) {
+            if (rest === null) rest = [row]
+            else rest.push(row)
+          }
+        }
+        const rows = favs === null ? groupRows : (rest === null ? favs : favs.concat(rest))
+        return { grouped: false, sections: EMPTY_ARRAY, rows }
+      }, [catalogIndex, effortPane, favoriteKeys, normalizedQuery, pane, searching])
+
+      const effortChoices = useMemo(() => {
+        if (reasoning === undefined) return EMPTY_ARRAY
+        const level = reasoning.efforts.find(option => option.id === reasoning.defaultEffort)
+        const follow = level ? t('effort.followNamed', { level: level.name }) : t('effort.follow')
+        return [
+          { key: 'provider-default', effort: undefined, label: follow },
+          ...reasoning.efforts.map(item => ({ key: `effort:${item.id}`, effort: item.id, label: item.name })),
+        ]
+      }, [reasoning, t])
+
+      const showEffortRow = reasoning !== undefined && !effortPane
+      const visibleCount = effortPane ? effortChoices.length : listed.rows.length
+      const busy = state.status === 'selecting'
+      const initialLoading = !effortPane && state.status === 'loading' && groups.length === 0
+
+      // Only virtualize large lists when real browser layout exists (never in jsdom).
+      const shouldVirtualize = !effortPane && hasLayout && listed.rows.length > VIRTUAL_THRESHOLD
+
+      const virtualLayout = useMemo(() => {
+        if (!shouldVirtualize) return null
+        const rowH = metrics.rowHeight
+        const headH = metrics.headHeight
+        if (!listed.grouped) {
+          const count = listed.rows.length
+          const stride = rowH + ROW_GAP
+          return {
+            grouped: false,
+            count,
+            stride,
+            rowH,
+            totalHeight: count === 0 ? 0 : count * stride - ROW_GAP,
+          }
+        }
+        const sections = listed.sections
+        const itemCount = listed.rows.length + sections.length
+        const items = new Array(itemCount)
+        const offsets = new Float64Array(itemCount + 1)
+        const rowToFlat = new Int32Array(listed.rows.length)
+        let k = 0
+        let y = 0
+        for (let s = 0; s < sections.length; s += 1) {
+          const section = sections[s]
+          if (s > 0) y += SECTION_GAP
+          offsets[k] = y
+          items[k] = { kind: 'head', section }
+          y += headH
+          k += 1
+          const secItems = section.items
+          for (let r = 0; r < secItems.length; r += 1) {
+            if (r > 0) y += ROW_GAP
+            const entry = secItems[r]
+            offsets[k] = y
+            rowToFlat[entry.index] = k
+            items[k] = { kind: 'row', row: entry.row, index: entry.index }
+            y += rowH
+            k += 1
+          }
+        }
+        offsets[k] = y
+        return {
+          grouped: true,
+          count: itemCount,
+          items,
+          offsets,
+          rowToFlat,
+          rowH,
+          headH,
+          totalHeight: y,
+        }
+      }, [listed, metrics.headHeight, metrics.rowHeight, shouldVirtualize])
+
+      const computeRange = useCallback((scrollTop, layout, vpHeight) => {
+        const count = layout.count
+        if (count === 0) return { start: 0, end: 0, visStart: 0, visEnd: 0 }
+        const contentTop = Math.max(0, scrollTop - LIST_PADDING_Y)
+        let visStart
+        let visEnd
+        if (!layout.grouped) {
+          visStart = Math.max(0, Math.floor(contentTop / layout.stride))
+          visEnd = Math.min(count, Math.ceil((contentTop + vpHeight) / layout.stride))
+        } else {
+          visStart = findOffsetIndex(layout.offsets, count, contentTop)
+          visEnd = Math.min(count, findOffsetIndex(layout.offsets, count, contentTop + vpHeight) + 1)
+        }
+        return {
+          start: Math.max(0, visStart - VIRTUAL_OVERSCAN),
+          end: Math.min(count, visEnd + VIRTUAL_OVERSCAN),
+          visStart,
+          visEnd,
+        }
+      }, [])
+
+      const syncVirtualRange = useCallback((scrollTop, forceIncludeFlatIndex = -1, forceSync = false) => {
+        if (virtualLayout === null) return
+        const vpHeight = listRef.current?.clientHeight || DEFAULT_VIEWPORT_HEIGHT
+        const next = computeRange(scrollTop, virtualLayout, vpHeight)
+        const cur = virtualRangeRef.current
+        const needInclude = forceIncludeFlatIndex >= 0
+          && (forceIncludeFlatIndex < cur.start || forceIncludeFlatIndex >= cur.end)
+        if (!forceSync && !needInclude) {
+          const topOk = cur.start === 0 || next.visStart >= cur.start + VIRTUAL_MARGIN
+          const botOk = cur.end >= virtualLayout.count || next.visEnd <= cur.end - VIRTUAL_MARGIN
+          if (topOk && botOk) return
+        }
+        let start = next.start
+        let end = next.end
+        if (forceIncludeFlatIndex >= 0) {
+          if (forceIncludeFlatIndex < start) start = Math.max(0, forceIncludeFlatIndex - VIRTUAL_MARGIN)
+          if (forceIncludeFlatIndex >= end) end = Math.min(virtualLayout.count, forceIncludeFlatIndex + VIRTUAL_MARGIN + 1)
+        }
+        if (start !== cur.start || end !== cur.end) {
+          setVirtualRange({ start, end })
+        }
+      }, [computeRange, virtualLayout])
+
+      const effectiveHighlight = useCallback(() => {
+        const active = activeRowRef.current
+        if (active !== null) {
+          if (active.index < visibleCount) return active.index
+          activeRowRef.current = null
+        }
+        return searching && visibleCount > 0 ? 0 : null
+      }, [searching, visibleCount])
+
+      const applyHighlightDom = useCallback(() => {
+        const index = effectiveHighlight()
+        const nextNode = index === null ? null : (rowNodesRef.current.get(index) ?? null)
+        const prevNode = highlightedNodeRef.current
+        if (prevNode !== nextNode) {
+          if (prevNode !== null) prevNode.classList.remove('t3mp-row-active')
+          if (nextNode !== null) nextNode.classList.add('t3mp-row-active')
+          highlightedNodeRef.current = nextNode
+        } else if (nextNode !== null && !nextNode.classList.contains('t3mp-row-active')) {
+          nextNode.classList.add('t3mp-row-active')
+        }
+      }, [effectiveHighlight])
+
+      const resetListScroll = useCallback(() => {
+        activeRowRef.current = null
+        // Immediately sync DOM highlight so no-op query/pane updates never
+        // leave a stale `.t3mp-row-active` out of sync with `activeRowRef`.
+        applyHighlightDom()
+        if (listRef.current !== null && listRef.current.scrollTop !== 0) {
+          listRef.current.scrollTop = 0
+        }
+        const initialEnd = Math.ceil(DEFAULT_VIEWPORT_HEIGHT / (metrics.rowHeight + ROW_GAP)) + VIRTUAL_OVERSCAN
+        if (virtualRangeRef.current.start !== 0 || virtualRangeRef.current.end !== initialEnd) {
+          setVirtualRange({ start: 0, end: initialEnd })
+        }
+      }, [applyHighlightDom, metrics.rowHeight])
+
+      const activateIndex = useCallback((index) => {
+        if (index === null || index < 0 || index >= visibleCount) return
+        if (effortPane) {
+          const choice = effortChoices[index]
+          if (choice !== undefined) chooseEffort(choice.effort)
+        } else {
+          const row = listed.rows[index]
+          if (row !== undefined) chooseModel(row)
+        }
+      }, [chooseEffort, chooseModel, effortChoices, effortPane, listed.rows, visibleCount])
+
+      // Keep latest values in a ref so window listeners never churn while typing.
+      const latestRef = useRef(null)
+      latestRef.current = {
+        activateIndex, busy, current, effortPane, listed, effortChoices, routableKnown, routableSet,
+      }
+
+      // Position panel directly via DOM styles (no React state double-render!)
+      // and focus search input immediately once visible.
+      useLayoutEffect(() => {
+        const panel = panelRef.current
+        if (panel === null) return undefined
+        let lastLeft = NaN
+        let lastTop = NaN
+        let rafId = 0
+
+        const place = () => {
+          rafId = 0
+          const rect = triggerRef.current?.getBoundingClientRect()
+          if (rect === undefined) return
+          const width = panel.offsetWidth || PANEL_WIDTH
+          const height = panel.offsetHeight || PANEL_MAX_HEIGHT
+          let left = rect.right - width
+          let top = rect.top - 8 - height
+          left = Math.min(Math.max(left, PANEL_MARGIN), window.innerWidth - width - PANEL_MARGIN)
+          top = Math.min(Math.max(top, PANEL_MARGIN), window.innerHeight - height - PANEL_MARGIN)
+          if (left !== lastLeft || top !== lastTop) {
+            lastLeft = left
+            lastTop = top
+            panel.style.left = `${left}px`
+            panel.style.top = `${top}px`
+          }
+          if (panel.style.visibility !== 'visible') panel.style.visibility = 'visible'
+        }
+
+        const schedulePlace = () => {
+          if (rafId === 0) rafId = window.requestAnimationFrame(place)
+        }
+
+        const onScroll = (event) => {
+          // Scrolling inside the picker list or rail never moves the trigger.
+          if (event.target instanceof Node && panel.contains(event.target)) return
+          schedulePlace()
+        }
+
+        const onResize = () => {
+          rowMeasuredRef.current = false
+          headMeasuredRef.current = false
+          schedulePlace()
+        }
+
+        place()
+        searchRef.current?.focus({ preventScroll: true })
+        const focusFrame = window.requestAnimationFrame(() => {
+          if (document.activeElement !== searchRef.current) {
+            searchRef.current?.focus({ preventScroll: true })
+          }
+        })
+
+        let triggerObserver = null
+        if (typeof window.ResizeObserver === 'function' && triggerRef.current !== null) {
+          triggerObserver = new window.ResizeObserver(schedulePlace)
+          triggerObserver.observe(triggerRef.current)
+        }
+
+        window.addEventListener('scroll', onScroll, { capture: true, passive: true })
+        window.addEventListener('resize', onResize, { passive: true })
+        return () => {
+          window.cancelAnimationFrame(focusFrame)
+          if (rafId !== 0) window.cancelAnimationFrame(rafId)
+          triggerObserver?.disconnect()
+          window.removeEventListener('scroll', onScroll, true)
+          window.removeEventListener('resize', onResize)
+        }
+      }, [panelRef, triggerRef])
+
+      // Reconcile virtual window whenever `virtualLayout` appears or resizes
+      // (e.g. a background catalog refresh grows past VIRTUAL_THRESHOLD or
+      // shrinks while the user is scrolled near the bottom).
+      useLayoutEffect(() => {
+        if (virtualLayout === null || listRef.current === null) return
+        const listEl = listRef.current
+        const viewH = listEl.clientHeight || DEFAULT_VIEWPORT_HEIGHT
+        const maxScroll = Math.max(0, virtualLayout.totalHeight + LIST_PADDING_Y * 2 - viewH)
+        if (listEl.scrollTop > maxScroll) listEl.scrollTop = maxScroll
+        syncVirtualRange(listEl.scrollTop, -1, true)
+      }, [syncVirtualRange, virtualLayout])
+
+      // Index mounted row DOM elements when the rendered list changes; measure
+      // actual fractional row/head heights at most once per mount (or resize).
+      useLayoutEffect(() => {
+        const listEl = listRef.current
+        const map = rowNodesRef.current
+        map.clear()
+        if (listEl !== null) {
+          let firstRow = null
+          let firstHead = null
+          if (shouldVirtualize) {
+            const container = listEl.firstElementChild
+            if (container !== null) {
+              const children = container.children
+              for (let i = 0; i < children.length; i += 1) {
+                const el = children[i]
+                if (el.tagName === 'BUTTON') {
+                  if (firstRow === null) firstRow = el
+                  map.set(Number(el.dataset.t3mpIndex), el)
+                } else if (firstHead === null && el.className === 't3mp-section-head') {
+                  firstHead = el
+                }
+              }
+            }
+          } else {
+            const buttons = listEl.querySelectorAll('button[data-t3mp-row]')
+            for (let i = 0; i < buttons.length; i += 1) {
+              const btn = buttons[i]
+              map.set(Number(btn.dataset.t3mpIndex), btn)
+            }
+          }
+          if (shouldVirtualize && (!rowMeasuredRef.current || (listed.grouped && !headMeasuredRef.current))) {
+            let nextRowH = metrics.rowHeight
+            let nextHeadH = metrics.headHeight
+            if (!rowMeasuredRef.current && firstRow !== null) {
+              const hRow = firstRow.getBoundingClientRect().height || firstRow.offsetHeight
+              if (hRow > 0) {
+                rowMeasuredRef.current = true
+                nextRowH = hRow
+              }
+            }
+            if (listed.grouped && !headMeasuredRef.current && firstHead !== null) {
+              const hHead = firstHead.getBoundingClientRect().height || firstHead.offsetHeight
+              if (hHead > 0) {
+                headMeasuredRef.current = true
+                nextHeadH = hHead
+              }
+            }
+            if (Math.abs(nextRowH - metrics.rowHeight) > 0.25 || Math.abs(nextHeadH - metrics.headHeight) > 0.25) {
+              setMetrics({ rowHeight: nextRowH, headHeight: nextHeadH })
+            }
+          }
+        }
+      }, [
+        effortChoices, effortPane, listed,
+        metrics.headHeight, metrics.rowHeight,
+        shouldVirtualize, virtualRange.start, virtualRange.end,
+      ])
+
+      // Re-apply `.t3mp-row-active` after any commit that can change row
+      // presence or rewrite a row's `className` (e.g. `disabled` flip).
+      useLayoutEffect(() => {
+        applyHighlightDom()
+      }, [
+        applyHighlightDom, busy, current, effortChoices, effortPane, listed,
+        routableKnown, routableSet, shouldVirtualize, virtualRange.start, virtualRange.end,
+      ])
+
+      // Fast opens and background refreshes never insert a block above rows.
+      useEffect(() => {
+        if (!initialLoading) {
+          setShowInitialLoading(false)
+          return undefined
+        }
+        const timer = window.setTimeout(() => setShowInitialLoading(true), INITIAL_LOADING_DELAY_MS)
+        return () => window.clearTimeout(timer)
+      }, [initialLoading])
+
+      // Jump chords stay document-wide so a keystroke works while the composer
+      // editor or a row holds focus. Registered once per panel open.
+      useEffect(() => {
+        const onKeyDown = (event) => {
+          const cur = latestRef.current
+          if (cur.busy) return
+          const index = jumpIndexFromEvent(event)
+          if (index === null) return
+          if (cur.effortPane) {
+            if (index >= cur.effortChoices.length) return
+          } else {
+            const row = cur.listed.rows[index]
+            if (row === undefined) return
+            const unavailable = cur.routableKnown && !cur.routableSet.has(row.provider)
+            if (unavailable && row.provider !== cur.current?.provider) return
+          }
+          event.preventDefault()
+          event.stopPropagation()
+          cur.activateIndex(index)
+        }
+        window.addEventListener('keydown', onKeyDown, true)
+        return () => { window.removeEventListener('keydown', onKeyDown, true) }
+      }, [])
+
+      const moveHighlight = (delta) => {
+        if (visibleCount === 0) return
+        const prev = effectiveHighlight()
+        const next = prev === null ? (delta > 0 ? 0 : visibleCount - 1) : (prev + delta + visibleCount) % visibleCount
+        activeRowRef.current = { index: next, source: 'keyboard' }
+        const nextNode = rowNodesRef.current.get(next)
+        if (nextNode !== undefined) {
+          applyHighlightDom()
+          if (next !== prev) nextNode.scrollIntoView({ block: 'nearest' })
+          return
+        }
+        // Off-screen row in a virtualized list: scroll to it and update the window.
+        if (virtualLayout !== null && listRef.current !== null) {
+          const listEl = listRef.current
+          const flatIdx = virtualLayout.grouped ? virtualLayout.rowToFlat[next] : next
+          const rawTop = virtualLayout.grouped ? virtualLayout.offsets[flatIdx] : flatIdx * virtualLayout.stride
+          const itemTop = rawTop + LIST_PADDING_Y
+          const itemBottom = itemTop + virtualLayout.rowH
+          const viewTop = listEl.scrollTop
+          const viewH = listEl.clientHeight || DEFAULT_VIEWPORT_HEIGHT
+          let targetScroll = viewTop
+          if (itemTop < viewTop) targetScroll = rawTop
+          else if (itemBottom > viewTop + viewH) targetScroll = itemBottom + LIST_PADDING_Y - viewH
+          if (targetScroll !== viewTop) listEl.scrollTop = targetScroll
+          syncVirtualRange(listEl.scrollTop, flatIdx, true)
+        }
+      }
+
+      const onListPointerMove = useCallback((event) => {
+        if (event.pointerType === 'touch') return
+        const target = event.target
+        if (!(target instanceof Element)) return
+        const rowEl = target.closest('button[data-t3mp-row]')
+        if (rowEl === null || rowEl.disabled) return
+        const index = Number(rowEl.dataset.t3mpIndex)
+        const cur = activeRowRef.current
+        if (cur !== null && cur.source === 'pointer' && cur.index === index) return
+        activeRowRef.current = { index, source: 'pointer' }
+        applyHighlightDom()
+      }, [applyHighlightDom])
+
+      const onListPointerOut = useCallback((event) => {
+        const target = event.target
+        if (!(target instanceof Element)) return
+        const rowEl = target.closest('button[data-t3mp-row]')
+        if (rowEl === null) return
+        if (event.relatedTarget instanceof Node && rowEl.contains(event.relatedTarget)) return
+        const index = Number(rowEl.dataset.t3mpIndex)
+        const cur = activeRowRef.current
+        if (cur !== null && cur.source === 'pointer' && cur.index === index) {
+          activeRowRef.current = null
+          applyHighlightDom()
+        }
+      }, [applyHighlightDom])
+
+      const onListMouseDown = useCallback((event) => {
+        const target = event.target
+        if (!(target instanceof Element)) return
+        if (target.closest('.t3mp-star') !== null) {
+          event.preventDefault()
+          event.stopPropagation()
+        } else if (target.closest('button[data-t3mp-row]') !== null) {
+          event.preventDefault()
+        }
+      }, [])
+
+      const onListClick = useCallback((event) => {
+        const target = event.target
+        if (!(target instanceof Element)) return
+        const starEl = target.closest('.t3mp-star')
+        if (starEl !== null) {
+          const rowEl = starEl.closest('button[data-t3mp-row]')
+          if (rowEl === null) return
+          event.stopPropagation()
+          const index = Number(rowEl.dataset.t3mpIndex)
+          const row = latestRef.current.listed.rows[index]
+          if (row !== undefined) favorites.toggle(row.provider, row.model.id)
+          return
+        }
+        const rowEl = target.closest('button[data-t3mp-row]')
+        if (rowEl === null || rowEl.disabled) return
+        const index = Number(rowEl.dataset.t3mpIndex)
+        latestRef.current.activateIndex(index)
+      }, [favorites])
+
+      const onListScroll = useCallback((event) => {
+        if (virtualLayout === null) return
+        syncVirtualRange(event.currentTarget.scrollTop)
+      }, [syncVirtualRange, virtualLayout])
+
+      const onPanelKeyDown = (event) => {
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          if (effortPane) {
+            resetListScroll()
+            setPane(FAVORITES_PANE)
+            return
+          }
+          close(true)
+          return
+        }
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          const active = document.activeElement
+          if (active instanceof HTMLButtonElement && active.dataset.t3mpRail !== undefined) return
+          event.preventDefault()
+          moveHighlight(event.key === 'ArrowDown' ? 1 : -1)
+          return
+        }
+        if (event.key === 'Enter') {
+          if (document.activeElement === searchRef.current) {
+            event.preventDefault()
+            const hi = effectiveHighlight()
+            if (hi !== null) activateIndex(hi)
+          }
+        }
+      }
+
+      const railSelect = useCallback((id) => {
+        resetListScroll()
+        setPane(id)
+        setQuery('')
+        searchRef.current?.focus({ preventScroll: true })
+      }, [resetListScroll])
+
+      const onRailKeyDown = useCallback((event) => {
+        if (event.key === 'ArrowRight') {
+          event.preventDefault()
+          searchRef.current?.focus({ preventScroll: true })
+        }
+      }, [])
+
+      const emptyQuery = query.length === 0
+      const onSearchKeyDown = useCallback((event) => {
+        if (event.key === 'ArrowRight' && emptyQuery) {
+          event.preventDefault()
+          railRef.current?.querySelector('button')?.focus()
+          return
+        }
+        if (event.key === 'Tab' && event.shiftKey && !searching) {
+          event.preventDefault()
+          railRef.current?.querySelector('button')?.focus()
+        }
+      }, [emptyQuery, searching])
+
+      const onSearchChange = useCallback((event) => {
+        resetListScroll()
+        setQuery(event.target.value)
+      }, [resetListScroll])
+
+      const preventMouseDown = useCallback((event) => { event.preventDefault() }, [])
+      const stopMouseDown = useCallback((event) => { event.stopPropagation() }, [])
+      const openEffortPane = useCallback(() => {
+        resetListScroll()
+        setPane(EFFORT_PANE)
+      }, [resetListScroll])
+      const backToModels = useCallback(() => {
+        resetListScroll()
+        setPane(FAVORITES_PANE)
+      }, [resetListScroll])
+
+      const unavailableText = t('badge.unavailable')
+      const favAddText = t('favorite.add')
+      const favRemoveText = t('favorite.remove')
+      const shortcutTitles = useMemo(
+        () => JUMP_LABELS.map(label => t('shortcut.aria', { label })),
+        [t],
+      )
+
+      const renderModelRow = (row, index) => {
+        const isFavorite = favoriteKeys.has(row.key)
+        const isSelected = current !== null
+          && current.provider === row.provider
+          && current.model === row.model.id
+        const unavailable = routableKnown && !routableSet.has(row.provider)
+        const disabled = busy || (unavailable && current?.provider !== row.provider)
+        const meta = catalogIndex.providerMetaById.get(row.provider)
+        return h(ModelRow, {
+          key: row.key,
+          row,
+          index,
+          isFavorite,
+          isSelected,
+          unavailable,
+          jumpLabelText: index < JUMP_COUNT ? JUMP_LABELS[index] : undefined,
+          disabled,
+          image: iconMap.get(row.provider),
+          builtin: providerBuiltins.get(row.provider),
+          accentStyle: meta?.accentStyle,
+          initials: meta?.initials,
+          unavailableText,
+          favLabel: isFavorite ? favRemoveText : favAddText,
+          shortcutTitle: index < JUMP_COUNT ? shortcutTitles[index] : undefined,
+        })
+      }
+
+      let resultNodes
+      if (effortPane) {
+        resultNodes = effortChoices.map((choice, index) => h(EffortRow, {
+          key: choice.key,
+          choice,
+          index,
+          isSelected: current?.reasoningEffort === choice.effort,
+          jumpLabelText: index < JUMP_COUNT ? JUMP_LABELS[index] : undefined,
+          disabled: busy,
+        }))
+      } else if (virtualLayout !== null) {
+        const count = virtualLayout.count
+        const minWindow = Math.min(count, Math.ceil(DEFAULT_VIEWPORT_HEIGHT / (metrics.rowHeight + ROW_GAP)) + VIRTUAL_OVERSCAN)
+        let start = Math.min(virtualRange.start, Math.max(0, count - minWindow))
+        let end = Math.min(count, Math.max(virtualRange.end, start + minWindow))
+        if (!virtualLayout.grouped) {
+          const paddingTop = start * virtualLayout.stride
+          const paddingBottom = Math.max(0, (count - end) * virtualLayout.stride)
+          const slice = []
+          for (let i = start; i < end; i += 1) {
+            slice.push(renderModelRow(listed.rows[i], i))
+          }
+          resultNodes = h('div', {
+            className: 't3mp-virtual',
+            style: { paddingTop, paddingBottom },
+          }, slice)
+        } else {
+          const items = virtualLayout.items
+          const offsets = virtualLayout.offsets
+          const paddingTop = start < count ? offsets[start] : 0
+          let paddingBottom = 0
+          if (end > start && end <= count) {
+            const lastItem = items[end - 1]
+            const lastH = lastItem.kind === 'head' ? virtualLayout.headH : virtualLayout.rowH
+            paddingBottom = Math.max(0, virtualLayout.totalHeight - (offsets[end - 1] + lastH))
+          }
+          const slice = []
+          for (let k = start; k < end; k += 1) {
+            const item = items[k]
+            if (item.kind === 'head') {
+              const section = item.section
+              const meta = catalogIndex.providerMetaById.get(section.id)
+              slice.push(h(SectionHead, {
+                key: `sec:${section.id}`,
+                sectionId: section.id,
+                name: section.name,
+                unavailable: routableKnown && !routableSet.has(section.id),
+                image: iconMap.get(section.id),
+                builtin: providerBuiltins.get(section.id),
+                accentStyle: meta?.accentStyle,
+                initials: meta?.initials,
+                unavailableText,
+              }))
+            } else {
+              slice.push(renderModelRow(item.row, item.index))
+            }
+          }
+          resultNodes = h('div', {
+            className: 't3mp-virtual',
+            style: { paddingTop, paddingBottom },
+          }, slice)
+        }
+      } else if (listed.grouped) {
+        resultNodes = listed.sections.map(section => {
+          const meta = catalogIndex.providerMetaById.get(section.id)
+          return h('div', { className: 't3mp-section', key: section.id },
+            h(SectionHead, {
+              sectionId: section.id,
+              name: section.name,
+              unavailable: routableKnown && !routableSet.has(section.id),
+              image: iconMap.get(section.id),
+              builtin: providerBuiltins.get(section.id),
+              accentStyle: meta?.accentStyle,
+              initials: meta?.initials,
+              unavailableText,
+            }),
+            section.items.map(item => renderModelRow(item.row, item.index)),
+          )
+        })
+      } else {
+        resultNodes = listed.rows.map((row, index) => renderModelRow(row, index))
+      }
+
+      const empty = visibleCount === 0
+        && (state.status === 'ready' || (state.status === 'loading' && groups.length > 0))
+
+      // Memoize static sibling subtrees so virtualized list scrolling never
+      // recreates or reconciles the rail, search header, status bar, or footer.
+      const rail = useMemo(() => (searching ? null : h('div', {
+        ref: railRef,
+        className: 't3mp-rail',
+        role: 'toolbar',
+        'aria-label': t('rail.aria'),
+        'aria-orientation': 'vertical',
+        onKeyDown: onRailKeyDown,
+      },
+        h('div', { className: 't3mp-rail-inner' },
+          h('button', {
+            type: 'button',
+            'data-t3mp-rail': 'favorites',
+            className: pane === FAVORITES_PANE ? 't3mp-rail-button t3mp-rail-on' : 't3mp-rail-button',
+            'aria-pressed': pane === FAVORITES_PANE,
+            'aria-label': t('rail.favorites'),
+            title: t('rail.favorites'),
+            onMouseDown: preventMouseDown,
+            onClick: () => { railSelect(FAVORITES_PANE) },
+          }, RAIL_STAR_EL),
+          h('div', { className: 't3mp-rail-divider' }),
+          catalogIndex.providers.map(provider => h('button', {
+            key: provider.id,
+            type: 'button',
+            'data-t3mp-rail': provider.id,
+            className: pane === provider.id ? 't3mp-rail-button t3mp-rail-on' : 't3mp-rail-button',
+            'aria-pressed': pane === provider.id,
+            'aria-label': provider.name,
+            title: routableKnown && !routableSet.has(provider.id)
+              ? `${provider.name} — ${unavailableText}`
+              : provider.name,
+            onMouseDown: preventMouseDown,
+            onClick: () => { railSelect(provider.id) },
+          }, h(ProviderGlyph, {
+            providerId: provider.id,
+            name: provider.name,
+            className: 't3mp-rail-glyph',
+            image: iconMap.get(provider.id),
+            builtin: providerBuiltins.get(provider.id),
+            accentStyle: provider.accentStyle,
+            initials: provider.initials,
+          }))),
+        ),
+      )), [
+        catalogIndex.providers, iconMap, onRailKeyDown, pane, preventMouseDown,
+        providerBuiltins, railSelect, routableKnown, routableSet, searching, t, unavailableText,
+      ])
+
+      const header = useMemo(() => h('div', { className: 't3mp-search' },
+        h('div', { className: 't3mp-search-inner' },
+          SEARCH_ICON_EL,
+          h('input', {
+            ref: searchRef,
+            className: 't3mp-search-input',
+            type: 'text',
+            value: query,
+            placeholder: t('search.placeholder'),
+            'aria-label': t('search.placeholder'),
+            autoComplete: 'off',
+            spellCheck: false,
+            onChange: onSearchChange,
+            onKeyDown: onSearchKeyDown,
+            onMouseDown: stopMouseDown,
+          }),
+        ),
+      ), [onSearchChange, onSearchKeyDown, query, stopMouseDown, t])
+
+      const showLoadError = !effortPane && state.error !== null && lastActionRef.current === 'load'
+      const statusNodes = useMemo(() => {
+        const nodes = []
+        if (effortPane) {
+          nodes.push(h('div', { className: 't3mp-pane-head', key: 'pane-head' },
+            h('button', {
+              type: 'button',
+              className: 't3mp-back',
+              onMouseDown: preventMouseDown,
+              onClick: backToModels,
+            }, BACK_CHEVRON_EL, t('effort.back')),
+          ))
+        } else {
+          if (showLoadError) {
+            nodes.push(h('div', { className: 't3mp-error', key: 'error' },
+              h('span', {}, t('error.load', { message: state.error })),
+              h('button', { type: 'button', className: 't3mp-retry', onClick: reload }, t('action.retry')),
+            ))
+          }
+          for (let i = 0; i < state.failures.length; i += 1) {
+            const failure = state.failures[i]
+            nodes.push(h('div', { className: 't3mp-warning', key: `failure:${failure.id}` },
+              h('span', {}, t('warning.groupLoad', { name: failure.name, message: failure.message })),
+              h('button', { type: 'button', className: 't3mp-retry', onClick: reload }, t('action.retry')),
+            ))
+          }
+        }
+        return nodes
+      }, [backToModels, effortPane, preventMouseDown, reload, showLoadError, state.error, state.failures, t])
+
+      const effortRow = useMemo(() => (showEffortRow ? h('button', {
+        type: 'button',
+        className: 't3mp-effort-row',
+        title: effortContext,
+        disabled: current === null,
+        onMouseDown: preventMouseDown,
+        onClick: openEffortPane,
+      },
+        h('span', { className: 't3mp-effort-label' },
+          typeof pane === 'string' && pane !== current?.provider ? effortContext : t('effort.row')),
+        h('span', { className: 't3mp-effort-value' }, effortLabel ?? ''),
+        EFFORT_CHEVRON_EL,
+      ) : false), [current, effortContext, effortLabel, openEffortPane, pane, preventMouseDown, showEffortRow, t])
+
+      const iconProvider = !searching && !effortPane && pane !== FAVORITES_PANE
+        ? catalogIndex.providerMetaById.get(pane) ?? null
+        : null
+
+      return h('div', {
+        ref: panelRef,
+        className: 't3mp-panel',
+        role: 'dialog',
+        'aria-label': effortPane ? effortContext ?? t('effort.row') : t('panel.aria'),
+        onKeyDown: onPanelKeyDown,
+      },
+        rail,
+        h('div', { className: rail === null ? 't3mp-main t3mp-main-full' : 't3mp-main' },
+          header,
+          iconProvider ? h(ProviderIconEditor, {
+            key: iconProvider.id,
+            provider: iconProvider,
+            custom: iconMap.has(iconProvider.id),
+            store: providerIcons,
+            choosing: choosingIcon,
+            t,
+          }) : null,
+          statusNodes,
+          h('div', {
+            ref: listRef,
+            className: 't3mp-list scrollable',
+            onPointerMove: onListPointerMove,
+            onPointerOut: onListPointerOut,
+            onMouseDown: onListMouseDown,
+            onClick: onListClick,
+            onScroll: shouldVirtualize ? onListScroll : undefined,
+          },
+            resultNodes,
+            initialLoading && showInitialLoading
+              ? h('div', { className: 't3mp-status', role: 'status' }, t('status.loading')) : null,
+            empty ? h('div', { className: 't3mp-empty' }, t('empty.models')) : null,
+          ),
+          effortRow,
+        ),
+      )
+    }
+
+    /**
+     * Always-mounted seat shell: renders only the compact trigger and toast
+     * while closed, subscribing narrowly to its own provider's icon/brand/status.
+     */
+    function ModelPickerSeat({
+      locked, directory, load, select, favorites, providerIcons, providerBrands, routable, t,
+    }) {
       const state = useSnapshot(directory)
-      const catalog = useSnapshot(routable)
-      const favoriteList = useSnapshot(favorites)
+      const groups = state.groups
+      const current = state.current
+      const currentProvider = current?.provider ?? null
+
+      // Narrow per-provider selectors: unrelated provider icon/brand/availability
+      // changes cause zero re-renders on closed seats.
+      const triggerCustomIcon = useSyncExternalStore(
+        providerIcons.subscribe,
+        () => currentProvider === null ? undefined : providerIcons.getSnapshot().get(currentProvider),
+      )
+      const triggerBrand = useSyncExternalStore(
+        providerBrands.subscribe,
+        () => currentProvider === null ? undefined : providerBrands.getSnapshot().get(currentProvider),
+      )
+      const triggerUnavailable = useSyncExternalStore(
+        routable.subscribe,
+        () => {
+          if (currentProvider === null) return false
+          const set = routable.getSnapshot()
+          return set !== null && !set.has(currentProvider)
+        },
+      )
 
       const [open, setOpen] = useState(false)
-      const [pane, setPane] = useState(FAVORITES_PANE)
-      const [query, setQuery] = useState('')
-      const [activeRow, setActiveRow] = useState(null)
-      const [showInitialLoading, setShowInitialLoading] = useState(false)
-      const [menuPos, setMenuPos] = useState(null)
+      const [initialPane, setInitialPane] = useState(FAVORITES_PANE)
       const [toast, setToast] = useState(null)
 
       const rootRef = useRef(null)
       const triggerRef = useRef(null)
       const panelRef = useRef(null)
-      const searchRef = useRef(null)
-      const railRef = useRef(null)
-      const rowRefs = useRef([])
+      const choosingIcon = useRef(false)
       const toastSeq = useRef(0)
       const lastActionRef = useRef('load')
 
-      const groups = state.groups
-      const current = state.current
-      const favoriteKeys = useMemo(
-        () => new Set(favoriteList.map(entry => `${entry.provider}\u0000${entry.model}`)),
-        [favoriteList],
-      )
-      const routableKnown = catalog.providers !== null
-      const routableSet = useMemo(() => new Set(catalog.providers ?? []), [catalog.providers])
-
-      /** Every advertised model with the provider facts the rows render. */
-      const allRows = useMemo(() => {
-        const rows = []
-        groups.forEach((group, groupIndex) => {
-          group.models.forEach((model, modelIndex) => {
-            const key = `${group.id}\u0000${model.id}`
-            rows.push({
-              key,
-              provider: group.id,
-              providerName: displayProviderName(group.name),
-              model,
-              groupIndex,
-              modelIndex,
-              favorite: favoriteKeys.has(key),
-              unavailable: routableKnown && !routableSet.has(group.id),
-            })
-          })
-        })
-        return rows
-      }, [groups, favoriteKeys, routableKnown, routableSet])
-
-      const rowByKey = useMemo(() => new Map(allRows.map(row => [row.key, row])), [allRows])
-      const currentRow = current === null
-        ? undefined
-        : rowByKey.get(`${current.provider}\u0000${current.model}`)
-      const reasoning = currentRow?.model.reasoning
+      const currentEntry = useMemo(() => findCurrentEntry(groups, current), [groups, current])
+      const reasoning = currentEntry?.model.reasoning
       const effectiveEffort = current?.reasoningEffort ?? reasoning?.defaultEffort
       const effortLabel = reasoning === undefined
         ? undefined
@@ -901,99 +2230,22 @@ window.__ModuleLoader__.load({
           ? t('effort.providerDefault')
           : reasoning.efforts.find(level => level.id === effectiveEffort)?.name ?? effectiveEffort
 
-      /** The provider list the rail renders, in catalog order. */
-      const providers = useMemo(
-        () => groups.map(group => ({ id: group.id, name: displayProviderName(group.name) })),
-        [groups],
-      )
-
-      const searching = normalize(query).length > 0
-
-      /** The rows the results column shows, plus whether they carry provider headings. */
-      const listed = useMemo(() => {
-        if (searching) {
-          const scored = []
-          for (const row of allRows) {
-            const score = scoreRow(row, query)
-            if (score !== null) scored.push({ row, score })
-          }
-          scored.sort((left, right) => {
-            if (left.score !== right.score) return left.score - right.score
-            const leftFavorite = left.row.favorite ? 0 : 1
-            const rightFavorite = right.row.favorite ? 0 : 1
-            if (leftFavorite !== rightFavorite) return leftFavorite - rightFavorite
-            if (left.row.groupIndex !== right.row.groupIndex) return left.row.groupIndex - right.row.groupIndex
-            if (left.row.modelIndex !== right.row.modelIndex) return left.row.modelIndex - right.row.modelIndex
-            return searchText(left.row).localeCompare(searchText(right.row))
-          })
-          const sections = []
-          const byProvider = new Map()
-          for (const { row } of scored) {
-            let section = byProvider.get(row.provider)
-            if (section === undefined) {
-              section = { id: row.provider, name: row.providerName, rows: [], unavailable: row.unavailable }
-              byProvider.set(row.provider, section)
-              sections.push(section)
-            }
-            section.rows.push(row)
-          }
-          return { grouped: true, sections, rows: scored.map(entry => entry.row) }
-        }
-        if (pane === FAVORITES_PANE) {
-          const rows = allRows
-            .filter(row => row.favorite)
-            .sort((left, right) => (left.groupIndex - right.groupIndex) || (left.modelIndex - right.modelIndex))
-          return { grouped: false, sections: [], rows }
-        }
-        const rows = allRows
-          .filter(row => row.provider === pane)
-          .sort((left, right) => (Number(right.favorite) - Number(left.favorite)) || (left.modelIndex - right.modelIndex))
-        return { grouped: false, sections: [], rows }
-      }, [allRows, pane, query, searching])
-
-      const effortChoices = useMemo(() => {
-        if (reasoning === undefined) return []
-        const level = reasoning.efforts.find(option => option.id === reasoning.defaultEffort)
-        const follow = level ? t('effort.followNamed', { level: level.name }) : t('effort.follow')
-        return [
-          { key: 'provider-default', effort: undefined, label: follow },
-          ...reasoning.efforts.map(level => ({ key: `effort:${level.id}`, effort: level.id, label: level.name })),
-        ]
-      }, [reasoning, t])
-
-      const showEffortRow = reasoning !== undefined && pane !== EFFORT_PANE
-      const effortPane = pane === EFFORT_PANE
-
-      /** Flattened display order: what the keyboard and the jump chords index into. */
-      const visibleRows = useMemo(() => (effortPane
-        ? effortChoices.map(choice => ({ kind: 'effort', choice }))
-        : listed.rows.map(row => ({ kind: 'model', row }))), [effortChoices, effortPane, listed.rows])
-
-      /** Cmd/Ctrl+1..9 for the first nine visible rows. */
-      const jumpLabels = useMemo(() => {
-        const labels = new Map()
-        for (let index = 0; index < Math.min(JUMP_COUNT, visibleRows.length); index += 1) {
-          const entry = visibleRows[index]
-          labels.set(entry.kind === 'model' ? entry.row.key : entry.choice.key, jumpLabel(index))
-        }
-        return labels
-      }, [visibleRows])
-
-      const highlight = activeRow?.index ?? (searching && visibleRows.length > 0 ? 0 : null)
-      const busy = state.status === 'selecting'
-      const initialLoading = !effortPane && state.status === 'loading' && groups.length === 0
-
-      const modelLabel = currentRow?.model.name
+      const modelLabel = currentEntry?.model.name
         ?? (current === null ? t('trigger.fallback') : `${current.provider}/${current.model}`)
-      const effortContext = currentRow && t('effort.forModel', { model: `${currentRow.providerName} / ${modelLabel}` })
+      const triggerProviderName = currentEntry?.providerName ?? current?.provider ?? ''
+      const effortContext = currentEntry !== null
+        ? t('effort.forModel', { model: `${currentEntry.providerName} / ${modelLabel}` })
+        : undefined
       const triggerLabel = effortLabel === undefined ? modelLabel : `${modelLabel} · ${effortLabel}`
       const triggerAria = current === null
         ? t('trigger.fallback')
         : effortLabel === undefined
           ? t('trigger.aria', { model: modelLabel })
           : t('trigger.ariaEffort', { model: modelLabel, effort: effortLabel })
-      const triggerUnavailable = currentRow?.unavailable === true
-        || (current !== null && routableKnown && !routableSet.has(current.provider))
+      const triggerBuiltin = useMemo(
+        () => currentProvider === null ? undefined : builtinIcon(currentProvider, triggerProviderName, triggerBrand),
+        [currentProvider, triggerBrand, triggerProviderName],
+      )
 
       const reload = useCallback(() => {
         lastActionRef.current = 'load'
@@ -1002,23 +2254,19 @@ window.__ModuleLoader__.load({
 
       const close = useCallback((restoreFocus) => {
         setOpen(false)
-        setPane(FAVORITES_PANE)
-        setQuery('')
-        setActiveRow(null)
         if (restoreFocus === true) queueMicrotask(() => { triggerRef.current?.focus() })
       }, [])
 
       const show = useCallback(() => {
         setToast(null)
         triggerRef.current?.focus()
-        setPane(favoriteList.length > 0 ? FAVORITES_PANE : (current?.provider ?? FAVORITES_PANE))
-        setQuery('')
-        setActiveRow(null)
+        const hasFavs = favorites.getSnapshot().list.length > 0
+        setInitialPane(hasFavs ? FAVORITES_PANE : (current?.provider ?? FAVORITES_PANE))
         setOpen(true)
         reload()
         routable.load()
         providerBrands.load()
-      }, [current, favoriteList.length, reload, routable, providerBrands])
+      }, [current, favorites, providerBrands, reload, routable])
 
       /** What the trigger click and the toggle chord both do. */
       const toggle = useCallback(() => {
@@ -1082,45 +2330,9 @@ window.__ModuleLoader__.load({
         void submit(selection, saveAcceptedEffort)
       }, [close, current, saveAcceptedEffort, submit])
 
-      const activate = useCallback((entry) => {
-        if (entry === undefined) return
-        if (entry.kind === 'effort') chooseEffort(entry.choice.effort)
-        else chooseModel(entry.row)
-      }, [chooseEffort, chooseModel])
-
-      // Focus the search field whenever the card opens, mirroring T3.
-      useLayoutEffect(() => {
-        if (!open) return
-        searchRef.current?.focus({ preventScroll: true })
-        const frame = window.requestAnimationFrame(() => {
-          searchRef.current?.focus({ preventScroll: true })
-        })
-        return () => { window.cancelAnimationFrame(frame) }
-      }, [open])
-
-      // Fast opens and background refreshes never insert a block above rows.
-      useEffect(() => {
-        if (!open || !initialLoading) {
-          setShowInitialLoading(false)
-          return
-        }
-        const timer = window.setTimeout(() => setShowInitialLoading(true), INITIAL_LOADING_DELAY_MS)
-        return () => window.clearTimeout(timer)
-      }, [open, initialLoading])
-
-      // Reset an explicit highlight when navigating between different lists.
-      useEffect(() => {
-        if (!open) return
-        setActiveRow(null)
-      }, [open, pane, query])
-
-      useEffect(() => {
-        if (activeRow !== null && activeRow.index >= visibleRows.length) setActiveRow(null)
-      }, [activeRow, visibleRows.length])
-
       // Outside press closes the card.
       useEffect(() => {
-        if (!open) return
+        if (!open) return undefined
         const onMouseDown = (event) => {
           if (rootRef.current?.contains(event.target) === true) return
           if (panelRef.current?.contains(event.target) === true) return
@@ -1130,118 +2342,23 @@ window.__ModuleLoader__.load({
         return () => { document.removeEventListener('mousedown', onMouseDown) }
       }, [open])
 
-      // Jump chords stay document-wide so a keystroke works while the composer
-      // editor or a row holds focus.
+      // Lend this seat to the document-wide toggle chord. Registered once per
+      // mount; dynamic props/callbacks are read through a ref so mount order is
+      // preserved without Set churn.
+      const chordRef = useRef(null)
+      chordRef.current = { locked, open, toggle }
       useEffect(() => {
-        if (!open) return
-        const onKeyDown = (event) => {
-          if (busy) return
-          const index = jumpIndexFromEvent(event)
-          if (index === null) return
-          const entry = visibleRows[index]
-          if (entry === undefined) return
-          if (entry.kind === 'model' && entry.row.unavailable && entry.row.provider !== current?.provider) return
-          event.preventDefault()
-          event.stopPropagation()
-          activate(entry)
-        }
-        window.addEventListener('keydown', onKeyDown, true)
-        return () => { window.removeEventListener('keydown', onKeyDown, true) }
-      }, [activate, busy, current, open, visibleRows])
-
-      // Lend this seat to the document-wide toggle chord. The handle reads the
-      // live DOM and the current props, so it is never stale between the
-      // keystroke and the render that follows it.
-      useEffect(() => {
-        if (!available) return undefined
         const handle = {
-          enabled: () => locked !== true && isRendered(rootRef.current),
-          toggle,
+          enabled: () => chordRef.current.locked !== true && isRendered(rootRef.current),
+          isOpen: () => chordRef.current.open,
+          toggle: () => chordRef.current.toggle(),
         }
         mountedPickers.add(handle)
         return () => { mountedPickers.delete(handle) }
-      }, [available, locked, toggle])
+      }, [])
 
-      // Portaled placement above the trigger, right edges aligned.
-      useLayoutEffect(() => {
-        if (!open) { setMenuPos(null); return }
-        const place = () => {
-          const rect = triggerRef.current?.getBoundingClientRect()
-          if (rect === undefined) return
-          const width = panelRef.current?.offsetWidth ?? PANEL_WIDTH
-          const height = panelRef.current?.offsetHeight ?? PANEL_MAX_HEIGHT
-          let left = rect.right - width
-          let top = rect.top - 8 - height
-          left = Math.min(Math.max(left, PANEL_MARGIN), window.innerWidth - width - PANEL_MARGIN)
-          top = Math.min(Math.max(top, PANEL_MARGIN), window.innerHeight - height - PANEL_MARGIN)
-          setMenuPos({ left, top })
-        }
-        place()
-        window.addEventListener('scroll', place, true)
-        window.addEventListener('resize', place)
-        return () => {
-          window.removeEventListener('scroll', place, true)
-          window.removeEventListener('resize', place)
-        }
-      }, [open, pane, query, state, listed])
-
-      if (!available) return null
-
-      const moveHighlight = (delta) => {
-        const count = visibleRows.length
-        if (count === 0) return
-        const next = highlight === null ? (delta > 0 ? 0 : count - 1) : (highlight + delta + count) % count
-        setActiveRow({ index: next, source: 'keyboard' })
-        // Only keyboard navigation moves the list. Hover just changes the highlight.
-        if (next !== highlight) rowRefs.current[next]?.scrollIntoView({ block: 'nearest' })
-      }
-
-      const rowPointerEvents = (index, disabled) => disabled ? {} : {
-        onPointerMove(event) {
-          // Moving within a row can take the highlight back from the keyboard.
-          if (event.pointerType !== 'touch' && (activeRow?.source !== 'pointer' || activeRow.index !== index)) {
-            setActiveRow({ index, source: 'pointer' })
-          }
-        },
-        onPointerLeave() {
-          setActiveRow(row => row?.source === 'pointer' && row.index === index ? null : row)
-        },
-      }
-
-      const onPanelKeyDown = (event) => {
-        if (event.key === 'Escape') {
-          event.preventDefault()
-          if (effortPane) {
-            setPane(FAVORITES_PANE)
-            return
-          }
-          close(true)
-          return
-        }
-        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-          const active = document.activeElement
-          if (active instanceof HTMLButtonElement && active.dataset.t3mpRow !== undefined) {
-            const index = rowRefs.current.indexOf(active)
-            if (index !== -1) {
-              event.preventDefault()
-              moveHighlight(event.key === 'ArrowDown' ? 1 : -1)
-              return
-            }
-          }
-          if (active instanceof HTMLButtonElement && active.dataset.t3mpRail !== undefined) return
-          event.preventDefault()
-          moveHighlight(event.key === 'ArrowDown' ? 1 : -1)
-          return
-        }
-        if (event.key === 'Enter') {
-          if (document.activeElement === searchRef.current) {
-            event.preventDefault()
-            if (highlight !== null) activate(visibleRows[highlight])
-          }
-        }
-      }
-
-      const onPanelBlur = (event) => {
+      const onRootBlur = useCallback((event) => {
+        if (!chordRef.current.open) return
         // The native file dialog may temporarily take focus outside the page.
         if (event.relatedTarget === null && choosingIcon.current) return
         if (event.relatedTarget instanceof Node && (
@@ -1249,269 +2366,17 @@ window.__ModuleLoader__.load({
           || panelRef.current?.contains(event.relatedTarget) === true
         )) return
         setOpen(false)
-      }
+      }, [])
 
-      const railSelect = (id) => {
-        setPane(id)
-        setQuery('')
-        setActiveRow(null)
-        searchRef.current?.focus({ preventScroll: true })
-      }
-
-      const onRailKeyDown = (event) => {
-        if (event.key === 'ArrowRight') {
-          event.preventDefault()
-          searchRef.current?.focus({ preventScroll: true })
-        }
-      }
-
-      const onSearchKeyDown = (event) => {
-        if (event.key === 'ArrowRight' && query.length === 0 && !searching) {
-          event.preventDefault()
-          railRef.current?.querySelector('button')?.focus()
-          return
-        }
-        if (event.key === 'Tab' && event.shiftKey && !searching) {
-          event.preventDefault()
-          railRef.current?.querySelector('button')?.focus()
-        }
-      }
-
-      rowRefs.current = []
-
-      const renderModelRow = (row, index) => {
-        const isFavorite = favoriteKeys.has(row.key)
-        const isSelected = current !== null
-          && current.provider === row.provider
-          && current.model === row.model.id
-        const label = jumpLabels.get(row.key)
-        const disabled = busy
-          || (row.unavailable && current?.provider !== row.provider)
-        return h('button', {
-          key: row.key,
-          ref: (node) => { rowRefs.current[index] = node },
-          type: 'button',
-          role: 'menuitemradio',
-          'aria-label': [row.model.name, row.providerName, row.unavailable && t('badge.unavailable')].filter(Boolean).join(' · '),
-          'aria-checked': isSelected,
-          'aria-disabled': disabled || undefined,
-          'data-t3mp-row': '',
-          className: [
-            't3mp-row',
-            highlight === index && 't3mp-row-active',
-            disabled && 't3mp-row-disabled',
-          ].filter(Boolean).join(' '),
-          disabled,
-          ...rowPointerEvents(index, disabled),
-          onMouseDown: (event) => { event.preventDefault() },
-          onClick: () => { chooseModel(row) },
-        },
-          h('span', { className: 't3mp-row-main' },
-            h('span', { className: 't3mp-row-title' },
-              glyph(row.provider, row.providerName, 't3mp-row-glyph'),
-              h('span', { className: 't3mp-row-name' }, row.model.name),
-              row.unavailable ? h('span', { className: 't3mp-badge' }, t('badge.unavailable')) : null,
-            ),
-          ),
-          h('span', { className: 't3mp-row-end' },
-            isSelected ? h(CheckIcon, { className: 't3mp-check' }) : null,
-            label !== undefined ? h('kbd', { className: 't3mp-kbd', title: t('shortcut.aria', { label }) }, label) : null,
-            h('span', {
-              role: 'button',
-              tabIndex: -1,
-              className: isFavorite ? 't3mp-star t3mp-star-on' : 't3mp-star',
-              'aria-label': isFavorite ? t('favorite.remove') : t('favorite.add'),
-              'aria-pressed': isFavorite,
-              title: isFavorite ? t('favorite.remove') : t('favorite.add'),
-              onMouseDown: (event) => { event.preventDefault(); event.stopPropagation() },
-              onClick: (event) => {
-                event.stopPropagation()
-                favorites.toggle(row.provider, row.model.id)
-              },
-            }, h(StarIcon, { filled: isFavorite, className: 't3mp-star-icon' })),
-          ),
-        )
-      }
-
-      const renderEffortRow = (choice, index) => {
-        const isSelected = current?.reasoningEffort === choice.effort
-        const label = jumpLabels.get(choice.key)
-        return h('button', {
-          key: choice.key,
-          ref: (node) => { rowRefs.current[index] = node },
-          type: 'button',
-          role: 'menuitemradio',
-          'aria-checked': isSelected,
-          'data-t3mp-row': '',
-          className: [
-            't3mp-row',
-            highlight === index && 't3mp-row-active',
-          ].filter(Boolean).join(' '),
-          disabled: busy,
-          ...rowPointerEvents(index, busy),
-          onMouseDown: (event) => { event.preventDefault() },
-          onClick: () => { chooseEffort(choice.effort) },
-        },
-          h('span', { className: 't3mp-row-main' },
-            h('span', { className: 't3mp-row-title' },
-              h('span', { className: 't3mp-row-name' }, choice.label),
-            ),
-          ),
-          h('span', { className: 't3mp-row-end' },
-            isSelected ? h(CheckIcon, { className: 't3mp-check' }) : null,
-            label !== undefined ? h('kbd', { className: 't3mp-kbd' }, label) : null,
-          ),
-        )
-      }
-
-      const renderSection = (section) => h('div', { className: 't3mp-section', key: section.id },
-        h('div', { className: 't3mp-section-head' },
-          glyph(section.id, section.name, 't3mp-section-glyph'),
-          h('span', { className: 't3mp-section-name' }, section.name),
-          section.unavailable ? h('span', { className: 't3mp-badge' }, t('badge.unavailable')) : null,
-        ),
-        section.rows.map(row => renderModelRow(row, listed.rows.indexOf(row))),
-      )
-
-      const resultNodes = effortPane
-        ? visibleRows.map((entry, index) => renderEffortRow(entry.choice, index))
-        : listed.grouped
-          ? listed.sections.map(renderSection)
-          : listed.rows.map((row, index) => renderModelRow(row, index))
-
-      const empty = visibleRows.length === 0
-        && (state.status === 'ready' || (state.status === 'loading' && groups.length > 0))
-
-      const rail = searching ? null : h('div', {
-        ref: railRef,
-        className: 't3mp-rail',
-        role: 'toolbar',
-        'aria-label': t('rail.aria'),
-        'aria-orientation': 'vertical',
-        onKeyDown: onRailKeyDown,
-      },
-        h('div', { className: 't3mp-rail-inner' },
-          h('button', {
-            type: 'button',
-            'data-t3mp-rail': 'favorites',
-            className: pane === FAVORITES_PANE ? 't3mp-rail-button t3mp-rail-on' : 't3mp-rail-button',
-            'aria-pressed': pane === FAVORITES_PANE,
-            'aria-label': t('rail.favorites'),
-            title: t('rail.favorites'),
-            onMouseDown: (event) => { event.preventDefault() },
-            onClick: () => { railSelect(FAVORITES_PANE) },
-          }, h(StarIcon, { filled: true, className: 't3mp-rail-icon' })),
-          h('div', { className: 't3mp-rail-divider' }),
-          providers.map(provider => h('button', {
-            key: provider.id,
-            type: 'button',
-            'data-t3mp-rail': provider.id,
-            className: pane === provider.id ? 't3mp-rail-button t3mp-rail-on' : 't3mp-rail-button',
-            'aria-pressed': pane === provider.id,
-            'aria-label': provider.name,
-            title: routableKnown && !routableSet.has(provider.id)
-              ? `${provider.name} — ${t('badge.unavailable')}`
-              : provider.name,
-            onMouseDown: (event) => { event.preventDefault() },
-            onClick: () => { railSelect(provider.id) },
-          }, glyph(provider.id, provider.name, 't3mp-rail-glyph'))),
-        ),
-      )
-
-      const header = h('div', { className: 't3mp-search' },
-        h('div', { className: 't3mp-search-inner' },
-          h(SearchIcon, { className: 't3mp-search-icon' }),
-          h('input', {
-            ref: searchRef,
-            className: 't3mp-search-input',
-            type: 'text',
-            value: query,
-            placeholder: t('search.placeholder'),
-            'aria-label': t('search.placeholder'),
-            autoComplete: 'off',
-            spellCheck: false,
-            onChange: (event) => { setQuery(event.target.value) },
-            onKeyDown: onSearchKeyDown,
-            onMouseDown: (event) => { event.stopPropagation() },
-          }),
-        ),
-      )
-
-      const statusNodes = []
-      if (effortPane) {
-        statusNodes.push(h('div', { className: 't3mp-pane-head', key: 'pane-head' },
-          h('button', {
-            type: 'button',
-            className: 't3mp-back',
-            onMouseDown: (event) => { event.preventDefault() },
-            onClick: () => { setPane(FAVORITES_PANE) },
-          }, h(ChevronRightIcon, { className: 't3mp-back-icon' }), t('effort.back')),
-        ))
-      } else {
-        if (state.error !== null && lastActionRef.current === 'load') {
-          statusNodes.push(h('div', { className: 't3mp-error', key: 'error' },
-            h('span', {}, t('error.load', { message: state.error })),
-            h('button', { type: 'button', className: 't3mp-retry', onClick: reload }, t('action.retry')),
-          ))
-        }
-        for (const failure of state.failures) {
-          statusNodes.push(h('div', { className: 't3mp-warning', key: `failure:${failure.id}` },
-            h('span', {}, t('warning.groupLoad', { name: failure.name, message: failure.message })),
-            h('button', { type: 'button', className: 't3mp-retry', onClick: reload }, t('action.retry')),
-          ))
-        }
-      }
-
-      const effortRow = showEffortRow && h('button', {
-        type: 'button',
-        className: 't3mp-effort-row',
-        title: effortContext,
-        disabled: current === null,
-        onMouseDown: (event) => { event.preventDefault() },
-        onClick: () => { setPane(EFFORT_PANE) },
-      },
-        h('span', { className: 't3mp-effort-label' },
-          typeof pane === 'string' && pane !== current?.provider ? effortContext : t('effort.row')),
-        h('span', { className: 't3mp-effort-value' }, effortLabel ?? ''),
-        h(ChevronRightIcon, { className: 't3mp-effort-chevron' }),
-      )
-
-      const iconProvider = !searching && !effortPane && pane !== FAVORITES_PANE
-        ? providers.find(provider => provider.id === pane) : null
-      const panel = h('div', {
-        ref: panelRef,
-        className: 't3mp-panel',
-        style: menuPos ?? { visibility: 'hidden', left: 0, top: 0 },
-        role: 'dialog',
-        'aria-label': effortPane ? effortContext ?? t('effort.row') : t('panel.aria'),
-        onKeyDown: onPanelKeyDown,
-        onBlur: onPanelBlur,
-      },
-        rail,
-        h('div', { className: rail === null ? 't3mp-main t3mp-main-full' : 't3mp-main' },
-          header,
-          iconProvider ? h(ProviderIconEditor, {
-            key: iconProvider.id, provider: iconProvider, custom: iconMap.has(iconProvider.id),
-            store: providerIcons, choosing: choosingIcon, t,
-          }) : null,
-          statusNodes,
-          h('div', { className: 't3mp-list scrollable' },
-            resultNodes,
-            initialLoading && showInitialLoading
-              ? h('div', { className: 't3mp-status', role: 'status' }, t('status.loading')) : null,
-            empty ? h('div', { className: 't3mp-empty' }, t('empty.models')) : null,
-          ),
-          effortRow,
-        ),
-      )
+      const onRootMouseDown = useCallback((event) => {
+        if (event.target instanceof Element && event.target.closest('button') !== null) event.preventDefault()
+      }, [])
 
       return h('div', {
         ref: rootRef,
         className: 't3mp-root',
-        onBlur: onPanelBlur,
-        onMouseDown: (event) => {
-          if (event.target instanceof Element && event.target.closest('button') !== null) event.preventDefault()
-        },
+        onBlur: onRootBlur,
+        onMouseDown: onRootMouseDown,
       },
         h('button', {
           ref: triggerRef,
@@ -1520,23 +2385,62 @@ window.__ModuleLoader__.load({
           'aria-label': triggerAria,
           'aria-haspopup': 'dialog',
           'aria-expanded': open,
-          title: `${triggerLabel} · ${toggleLabel()}`,
+          title: `${triggerLabel} · ${TOGGLE_LABEL}`,
           disabled: locked,
           onClick: toggle,
         },
           current !== null
-            ? glyph(current.provider, currentRow?.providerName ?? current.provider, 't3mp-trigger-glyph')
-            : h(ChevronDownIcon, { className: 't3mp-trigger-fallback' }),
+            ? h(ProviderGlyph, {
+              key: current.provider,
+              providerId: current.provider,
+              name: triggerProviderName,
+              className: 't3mp-trigger-glyph',
+              image: triggerCustomIcon,
+              builtin: triggerBuiltin,
+            })
+            : CHEVRON_FALLBACK_EL,
           h('span', { className: 't3mp-trigger-label' }, modelLabel),
           triggerUnavailable
             ? h('span', { className: 't3mp-badge' }, t('badge.unavailable'))
             : null,
-          h(ChevronDownIcon, { className: open ? 't3mp-chevron t3mp-chevron-open' : 't3mp-chevron' }),
+          open ? CHEVRON_OPEN_EL : CHEVRON_CLOSED_EL,
         ),
-        open ? ReactDOM.createPortal(panel, document.body) : null,
+        open ? ReactDOM.createPortal(
+          h(ModelPickerPanel, {
+            initialPane,
+            state,
+            currentEntry,
+            reasoning,
+            effortLabel,
+            effortContext,
+            favorites,
+            providerIcons,
+            providerBrands,
+            routable,
+            triggerRef,
+            panelRef,
+            choosingIcon,
+            lastActionRef,
+            reload,
+            close,
+            chooseModel,
+            chooseEffort,
+            t,
+          }),
+          document.body,
+        ) : null,
         toast === null ? null : h('div', { key: toast.seq, className: 't3mp-toast', role: 'status' }, toast.text),
       )
     }
+
+    /**
+     * The composer's model seat: guards unavailable (subagent) seats before
+     * mounting any hooks or store subscriptions.
+     */
+    const ModelPicker = memo(function ModelPicker(props) {
+      if (!props.available) return null
+      return h(ModelPickerSeat, props)
+    })
 
     // ----------------------------------------------------------------- styles
 
@@ -1568,10 +2472,11 @@ window.__ModuleLoader__.load({
 }
 
 .t3mp-panel {
-  position: fixed; z-index: 1100; display: flex; flex-direction: row;
+  position: fixed; left: 0; top: 0; visibility: hidden; z-index: 1100; display: flex; flex-direction: row;
   width: ${PANEL_WIDTH}px; max-width: calc(100vw - 24px);
   height: ${PANEL_MAX_HEIGHT}px; max-height: calc(100vh - 24px);
   overflow: hidden; padding: 0; border: 0; border-radius: 16px;
+  contain: layout style;
   background: var(--dsw-specific-menu);
   backdrop-filter: var(--dsw-menu-backdrop-filter);
   --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
@@ -1582,7 +2487,7 @@ window.__ModuleLoader__.load({
   font-family: var(--dsw-font-family);
 }
 
-.t3mp-rail { width: 44px; flex: 0 0 44px; overflow: hidden; background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 55%, transparent); }
+.t3mp-rail { width: 44px; flex: 0 0 44px; overflow: hidden; contain: layout style paint; background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 55%, transparent); }
 .t3mp-rail-inner {
   box-sizing: border-box; display: flex; flex-direction: column; gap: 4px;
   padding: 4px; height: 100%; overflow-y: auto; scrollbar-width: none;
@@ -1635,8 +2540,10 @@ window.__ModuleLoader__.load({
 
 .t3mp-list {
   flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  contain: layout style paint;
   padding: 6px 2px; scrollbar-gutter: stable both-edges;
 }
+.t3mp-virtual { box-sizing: border-box; }
 .t3mp-status, .t3mp-empty { padding: 12px 12px; color: var(--dsw-alias-label-caption); font-size: 12px; }
 .t3mp-error, .t3mp-warning {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
@@ -1651,7 +2558,8 @@ window.__ModuleLoader__.load({
 }
 
 .t3mp-section { margin-bottom: 4px; }
-.t3mp-section-head { display: flex; align-items: center; gap: 6px; padding: 6px 8px 2px; }
+.t3mp-section-head { display: flex; align-items: center; gap: 6px; padding: 6px 8px 2px; contain: layout style; }
+.t3mp-row + .t3mp-section-head { margin-top: 4px; }
 .t3mp-section-glyph { transform: scale(0.875); transform-origin: left center; }
 .t3mp-section-name { font-size: 11px; font-weight: 600; letter-spacing: 0.02em; color: var(--dsw-alias-label-caption); text-transform: none; }
 
@@ -1660,11 +2568,12 @@ window.__ModuleLoader__.load({
   position: relative; display: flex; align-items: center; gap: 12px; width: 100%; max-width: 100%; min-width: 0;
   padding: 8px; border: none; border-radius: 8px; background: transparent;
   color: inherit; text-align: left; cursor: pointer; font-family: inherit;
+  contain: layout style;
 }
 .t3mp-row + .t3mp-row { margin-top: var(--t3mp-row-gap); }
-/* Keep the painted gap, but let the preceding row own its pointer area. */
-.t3mp-row:has(+ .t3mp-row)::after {
-  content: ''; position: absolute; inset: 100% 0 auto; height: var(--t3mp-row-gap);
+/* Keep the painted gap, but bridge its pointer area between adjacent rows without :has(). */
+.t3mp-row + .t3mp-row::before {
+  content: ''; position: absolute; inset: auto 0 100%; height: var(--t3mp-row-gap);
 }
 .t3mp-row-active { background: color-mix(in srgb, var(--dsw-specific-menu) 88%, var(--dsw-alias-label-primary)); }
 .t3mp-row-disabled { opacity: 0.5; cursor: not-allowed; }
@@ -1788,8 +2697,14 @@ body[data-ds-dark-theme] [data-t3mp-icon-theme="light"] { display: none; }
         void routable.load()
         providerBrands.refresh(true)
       })
-      ctx.remote.$on('llm/adapters-updated', refresh)
-      ctx.remote.$on('settings/document-updated', refresh)
+      ctx.effect(() => {
+        const off = ctx.remote.$on('llm/adapters-updated', refresh)
+        return typeof off === 'function' ? off : undefined
+      }, 't3-model-picker: adapter updates')
+      ctx.effect(() => {
+        const off = ctx.remote.$on('settings/document-updated', refresh)
+        return typeof off === 'function' ? off : undefined
+      }, 't3-model-picker: settings updates')
 
       // Cmd/Ctrl+Shift+M opens and closes the card. It has to be
       // document-wide and live while the card is closed, so it lives here
@@ -1809,6 +2724,10 @@ body[data-ds-dark-theme] [data-t3mp-icon-theme="light"] { display: none; }
         return () => { window.removeEventListener('keydown', onKeyDown, true) }
       }, 't3-model-picker: toggle chord')
 
+      // Cache per-directory prop bindings so parent composer re-renders receive
+      // referentially stable `load` / `select` callbacks for React.memo.
+      const seatBindings = new WeakMap()
+
       ctx.slots.inject('conversation.input.model', () => ctx.slots.register({
         name: 'conversation.input.model',
         // Lower than the shipped seat's default 0: same cell, different
@@ -1817,22 +2736,32 @@ body[data-ds-dark-theme] [data-t3mp-icon-theme="light"] { display: none; }
         locale: NS,
         inject: (sessionId) => {
           const directory = ctx.modelDirectories.directoryFor(sessionId)
-          const sessions = ctx.sessions
-          const available = sessions.subagentAddress(sessionId) === undefined
-          return {
-            available,
-            directory: directory.store,
-            load: () => {
-              if (available) directory.load().catch(() => { /* surfaced on the store */ })
-            },
-            select: selection => available
-              ? directory.select(selection)
-              : Promise.resolve(undefined),
-            favorites,
-            providerIcons,
-            providerBrands,
-            routable,
+          const available = ctx.sessions.subagentAddress(sessionId) === undefined
+          let byAvail = seatBindings.get(directory)
+          if (byAvail === undefined) {
+            byAvail = [null, null]
+            seatBindings.set(directory, byAvail)
           }
+          const slot = available ? 1 : 0
+          let binding = byAvail[slot]
+          if (binding === null || binding.directory !== directory.store) {
+            binding = {
+              available,
+              directory: directory.store,
+              load: () => {
+                if (available) directory.load().catch(() => { /* surfaced on the store */ })
+              },
+              select: selection => available
+                ? directory.select(selection)
+                : Promise.resolve(undefined),
+              favorites,
+              providerIcons,
+              providerBrands,
+              routable,
+            }
+            byAvail[slot] = binding
+          }
+          return binding
         },
       }, ModelPicker))
     }

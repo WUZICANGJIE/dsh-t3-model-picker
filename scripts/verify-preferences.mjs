@@ -701,3 +701,165 @@ test('oversize, mislabeled, corrupt and unwritable replacements leave the origin
   await ui.open()
   expectGlyphs(ui, A.provider, RED, '.t3mp-trigger', '.t3mp-rail', '.t3mp-row')
 })
+
+test('search ranking preserves tiered scores, favorites boost, non-ASCII and highlight resets', async t => {
+  const h = host({ provider: 'alpha', model: 'm1' })
+  h.directory.publish({
+    groups: [
+      {
+        id: 'alpha',
+        name: 'alpha_hub',
+        models: [
+          { id: 'm1', name: 'x'.repeat(80) + 'xyz', description: 'x a y b z fuzzy bait' },
+          { id: 'm2', name: 'foo_bar-baz/qux', description: 'boundary test' },
+          { id: 'm3', name: 'sonnet', description: 'exact name' },
+          { id: 'm4', name: 'sonnet-pro', description: 'prefix name' },
+          { id: 'm5', name: 'DeepSeek-R1 中文', description: '日本語 support' },
+        ],
+      },
+      {
+        id: 'beta',
+        name: 'Beta',
+        models: [
+          { id: 'b1', name: 'my-sonnet', description: 'boundary match' },
+          { id: 'b2', name: 'super_sonnet_extra', description: 'longer boundary' },
+        ],
+      },
+    ],
+  })
+  const ui = await mount(t, sessions(h))
+  await ui.open()
+  await searchFor(ui, 'sonnet')
+  const names = [...ui.doc.querySelectorAll('button[data-t3mp-row] .t3mp-row-name')].map(n => n.textContent)
+  assert.deepEqual(names.slice(0, 2), ['sonnet', 'sonnet-pro'], 'exact beats prefix')
+  assert.equal(Number(ui.doc.querySelector('.t3mp-row-active')?.dataset.t3mpIndex), 0)
+  // Arrow to row 1, then type trailing space: normalized query is unchanged, highlight must still reset to row 0.
+  await ui.press({ key: 'ArrowDown' }, ui.search())
+  assert.equal(Number(ui.doc.querySelector('.t3mp-row-active')?.dataset.t3mpIndex), 1)
+  await searchFor(ui, 'sonnet ')
+  const active = [...ui.doc.querySelectorAll('.t3mp-row-active')]
+  assert.equal(active.length, 1)
+  assert.equal(Number(active[0].dataset.t3mpIndex), 0, 'trailing space resets active highlight to first result')
+  // Non-ASCII and long-string includes vs fuzzy tie-break.
+  await searchFor(ui, '中文')
+  assert.deepEqual(
+    [...ui.doc.querySelectorAll('button[data-t3mp-row] .t3mp-row-name')].map(n => n.textContent),
+    ['DeepSeek-R1 中文'],
+  )
+  await searchFor(ui, 'xyz')
+  assert.equal(ui.doc.querySelectorAll('button[data-t3mp-row]').length, 1)
+  // Outside mousedown closes and clears query for next open.
+  await ui.act(async () => {
+    ui.doc.body.dispatchEvent(new ui.window.MouseEvent('mousedown', { bubbles: true }))
+  })
+  assert.equal(ui.panels(), 0)
+  await ui.open()
+  assert.equal(ui.search().value, '', 'query resets after outside click close')
+})
+
+test('highlight survives availability transitions and clears on active rail re-click', async t => {
+  const { promise, resolve } = Promise.withResolvers()
+  const h = host(A)
+  const ui = await mount(t, sessions(h), [], undefined, () => promise)
+  await ui.open()
+  await ui.click(ui.rail(B.provider))
+  const row = ui.doc.querySelector('button[data-t3mp-row]')
+  await ui.act(async () => {
+    row.dispatchEvent(new ui.window.MouseEvent('pointermove', { bubbles: true }))
+  })
+  assert.ok(row.classList.contains('t3mp-row-active'))
+  await ui.act(async () => {
+    resolve({ ok: true, value: { routableProviders: [A.provider] } })
+    await promise
+  })
+  assert.ok(row.disabled, 'row became unavailable')
+  assert.ok(row.classList.contains('t3mp-row-active'), 'highlight survives disabled className update')
+  await ui.click(ui.rail(B.provider))
+  assert.equal(ui.doc.querySelectorAll('.t3mp-row-active').length, 0, 're-clicking active rail clears highlight')
+})
+
+test('large catalogs virtualize flat and grouped lists across scrolling, resizing, and keyboard wrap', async t => {
+  const makeModels = (prefix, n) => Array.from({ length: n }, (_, i) => ({
+    id: `${prefix}-${i}`,
+    name: `${prefix.toUpperCase()} #${i}`,
+    description: `Common tag alpha ${i}`,
+  }))
+  const h = host({ provider: 'openrouter', model: 'm-0' })
+  h.directory.publish({ groups: [{ id: 'openrouter', name: 'OpenRouter', models: makeModels('m', 50) }] })
+  const ui = await mount(t, sessions(h))
+  // Provide non-zero layout metrics before opening so virtualization activates.
+  Object.defineProperty(ui.window.HTMLElement.prototype, 'offsetHeight', {
+    configurable: true,
+    get() {
+      if (this.classList?.contains('t3mp-trigger')) return 28
+      if (this.classList?.contains('t3mp-panel')) return 346
+      if (this.classList?.contains('t3mp-row')) return 38
+      if (this.classList?.contains('t3mp-section-head')) return 23
+      return 0
+    },
+  })
+  Object.defineProperty(ui.window.HTMLElement.prototype, 'clientHeight', {
+    configurable: true,
+    get() { return this.classList?.contains('t3mp-list') ? 240 : 0 },
+  })
+  await ui.open()
+  const list = ui.doc.querySelector('.t3mp-list')
+  // Grow past virtualization threshold while scrolled near bottom: must render visible rows, never blank.
+  list.scrollTop = 1600
+  await ui.act(async () => {
+    h.directory.publish({
+      groups: [
+        { id: 'openrouter', name: 'OpenRouter', models: makeModels('m', 250) },
+        { id: 'openai', name: 'OpenAI', models: makeModels('g', 100) },
+      ],
+    })
+  })
+  let rendered = [...list.querySelectorAll('button[data-t3mp-row] .t3mp-row-name')].map(n => n.textContent)
+  assert.ok(rendered.length > 0 && rendered.length < 40, `virtualized window size: ${rendered.length}`)
+  assert.ok(rendered.includes('M #40'), 'growing past threshold renders rows at current scrollTop')
+  // Shrink while scrolled at bottom: clamps cleanly without blanking.
+  await ui.act(async () => {
+    list.scrollTop = 9500
+    list.dispatchEvent(new ui.window.Event('scroll'))
+  })
+  await ui.act(async () => {
+    h.directory.publish({
+      groups: [
+        { id: 'openrouter', name: 'OpenRouter', models: makeModels('m', 80) },
+        { id: 'openai', name: 'OpenAI', models: makeModels('g', 100) },
+      ],
+    })
+  })
+  rendered = [...list.querySelectorAll('button[data-t3mp-row] .t3mp-row-name')].map(n => n.textContent)
+  assert.ok(rendered.length > 0 && rendered.includes('M #79'), 'shrinking at bottom remains populated')
+  // Wrap via ArrowUp from top to last item and activate via Enter.
+  await ui.click(ui.rail('openrouter'))
+  await ui.press({ key: 'ArrowUp' }, ui.search())
+  const wrapped = ui.doc.querySelector('.t3mp-row-active')
+  assert.equal(wrapped?.querySelector('.t3mp-row-name')?.textContent, 'M #79')
+  assert.equal(list.scrollTop, 79 * 40 + 38 + 12 - 240, 'off-screen wrap clears list bottom padding')
+  await ui.press({ key: 'Enter' }, ui.search())
+  assert.deepEqual(h.calls.at(-1), { provider: 'openrouter', model: 'm-79' })
+  // Re-open and test virtualized grouped search (180 matches across 2 sections).
+  await ui.open()
+  await searchFor(ui, 'alpha')
+  const searchList = ui.doc.querySelector('.t3mp-list')
+  const searchRowCount = searchList.querySelectorAll('button[data-t3mp-row]').length
+  assert.ok(searchRowCount > 0 && searchRowCount < 40, `grouped search is virtualized (${searchRowCount})`)
+  assert.ok(searchList.querySelectorAll('.t3mp-section-head').length >= 1, 'grouped search renders section headings')
+  await ui.press({ key: 'ArrowUp' }, ui.search())
+  assert.equal(Number(ui.doc.querySelector('.t3mp-row-active')?.dataset.t3mpIndex), 179)
+})
+
+test('this-bound host directory stores work without throwing', async t => {
+  class BoundStore {
+    constructor(snapshot) { this._snap = snapshot; this._listeners = new Set() }
+    getSnapshot() { return this._snap }
+    subscribe(fn) { this._listeners.add(fn); return () => this._listeners.delete(fn) }
+  }
+  const store = new BoundStore({ status: 'ready', groups: structuredClone(groups), current: { ...A }, failures: [], error: null })
+  const directory = { store, load: async () => {}, select: async () => ({ ok: true }) }
+  const ui = await mount(t, new Map([['session-1', { directory, calls: [] }]]))
+  await ui.open()
+  assert.ok(ui.doc.querySelectorAll('button[data-t3mp-row]').length > 0)
+})
