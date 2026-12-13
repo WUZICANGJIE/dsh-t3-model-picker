@@ -194,8 +194,8 @@ test('a stale preference falls back to a supported default or no effort on the c
 })
 
 for (const [route, follow, manual] of [
-  [A, 'Follow model default (Medium)', 'Medium'], // Even an explicit value equal to the default needs resetting.
-  [AUTO, 'Follow model default', 'High'],
+  [A, 'Default (Medium)', 'Medium'], // Even an explicit value equal to the default needs resetting.
+  [AUTO, 'Default', 'High'],
 ]) {
   test(`${follow}: rejected reset retains memory; accepted reset clears it across reload`, async t => {
     const h = host(route)
@@ -213,7 +213,7 @@ for (const [route, follow, manual] of [
     assert.deepEqual(h.calls.slice(retry), [route], 'accepted reset also omits reasoningEffort')
     await changeDefaultToEconomy(ui, h, route)
     assert.match(ui.triggers()[0].getAttribute('aria-label'), /Economy/, 'current session follows the changed default')
-    const choice = await ui.effortChoice('Follow model default (Economy)')
+    const choice = await ui.effortChoice('Default (Economy)')
     assert.equal(choice.getAttribute('aria-checked'), 'true', 'following, not explicitly set to Low')
     ui = await ui.reload()
     await ui.expectSwitch(PLAIN, undefined)
@@ -245,7 +245,7 @@ test('reset on an implicit current selection drops only its saved route, without
   // Another seat has removed the current session's override, not this browser's memory.
   await ui.act(async () => { h.directory.publish({ current: { ...A } }) })
   const before = h.calls.length
-  await ui.effort('Follow model default (Medium)')
+  await ui.effort('Default (Medium)')
   assert.equal(h.calls.length, before, 'an already-implicit session needs no Host selection')
   ui = await ui.reload()
   await ui.expectSwitch(B, 'low')      // Same display labels and model ID, different provider ID.

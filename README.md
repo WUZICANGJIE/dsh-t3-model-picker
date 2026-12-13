@@ -4,7 +4,7 @@ A model picker for DeepSeek Harness, forked from [yusufameri’s port of the T3 
 
 ## What this fork adds
 
-- **Remember reasoning effort.** Choose a level in the picker. When you switch back to that model with the same provider, the picker restores your choice. Choose **Follow model default** to clear that preference. The picker also follows the default if the saved level is no longer available.
+- **Remember reasoning effort.** Choose a level in the picker. When you switch back to that model with the same provider, the picker restores your choice. Choose **Default** to clear that preference. The picker also follows the default if the saved level is no longer available.
 - **Provider icons.** The picker ships [seven brand marks and a local inference chip](assets/provider-icons/) as transparent SVGs without background tiles. Several marks have separate light and dark variants, including OpenRouter’s purple and lime green. The picker recognizes supported cloud API domains and known provider IDs or names. Known local providers and loopback endpoints use the chip unless they have a brand icon. Unrecognized providers keep their initials. Click **Change icon** in a provider’s tab to override it with a PNG, JPEG, or WebP (up to 2 MiB), or **Reset** to restore the automatic icon. The DSH Host matches configured API addresses locally and sends only icon keys to the picker.
 
 Both preferences stay in your browser. No images are uploaded.

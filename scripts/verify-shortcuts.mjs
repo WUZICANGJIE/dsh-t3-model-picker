@@ -274,15 +274,17 @@ async function main() {
   await mac.click(effortRow)
   const effortHead = mac.window.document.querySelector('.t3mp-pane-head')
   const back = effortHead?.querySelector('button.t3mp-back') ?? null
-  check('the effort pane header contains only Back to models', back !== null
-    && effortHead.childElementCount === 1 && effortHead.textContent === mac.t('effort.back'))
-  check('Back to models is styled not to wrap', back !== null
+  check('the effort pane header contains only Back', back !== null
+    && effortHead.childElementCount === 1 && effortHead.textContent === 'Back')
+  check('Back is styled not to wrap', back !== null
     && mac.window.getComputedStyle(back).whiteSpace === 'nowrap')
   check('the effort dialog names the model for assistive technology',
     mac.window.document.querySelector('.t3mp-panel')?.getAttribute('aria-label')
       === mac.t('effort.forModel', { model: 'DeepSeek / DeepSeek Reasoner' }))
+  check('first effort choice is Default (Medium)', mac.window.document
+    .querySelector('[role="menuitemradio"][data-t3mp-index="0"] .t3mp-row-name')?.textContent === 'Default (Medium)')
   await mac.click(back)
-  check('Back to models restores the model list without closing the picker', mac.panels() === 1
+  check('Back restores the model list without closing the picker', mac.panels() === 1
     && mac.window.document.querySelector('.t3mp-pane-head') === null)
   await mac.click(mac.window.document.querySelector('.t3mp-effort-row'))
   await mac.press(MAC)
@@ -328,6 +330,8 @@ async function main() {
   await pc.click(pc.window.document.querySelector('.t3mp-effort-row'))
   const zhBack = pc.window.document.querySelector('.t3mp-back')
   check('Chinese effort pane uses the short back label', zhBack?.textContent === '返回')
+  check('first effort choice is 默认（Medium）', pc.window.document
+    .querySelector('[role="menuitemradio"][data-t3mp-index="0"] .t3mp-row-name')?.textContent === '默认（Medium）')
   await pc.click(zhBack)
   await pc.press(OTHER)
   check('Ctrl+Shift+M closes the card', pc.panels() === 0, `panels=${pc.panels()}`)
