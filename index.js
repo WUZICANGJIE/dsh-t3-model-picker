@@ -33,17 +33,37 @@ function getOwn(value, key) {
   return value !== null && typeof value === 'object' && Object.hasOwn(value, key) ? value[key] : undefined
 }
 
-function configuredIcons({ llm, settings }) {
-  const active = new Set()
-  for (const entry of llm.listProviders()) active.add(entry.id)
-  if (active.size === 0) return []
-  const providers = []
-  for (const entry of llm.listConfigurableProviders()) {
-    if (active.has(entry.provider)) providers.push(entry)
+function providerIconResponse(ctx, request) {
+  let stage = 'providers'
+  try {
+    const { llm } = ctx
+    const active = new Set()
+    for (const entry of llm.listProviders()) active.add(entry.id)
+    if (active.size === 0) return Response.json([], { headers: NO_STORE_HEADERS })
+
+    stage = 'configurable'
+    const providers = []
+    for (const entry of llm.listConfigurableProviders()) {
+      if (active.has(entry.provider)) providers.push(entry)
+    }
+    if (providers.length === 0) return Response.json([], { headers: NO_STORE_HEADERS })
+
+    stage = 'settings'
+    const namespaces = new Map()
+    for (const entry of ctx.settings.describe(REDACT_OPTIONS)) namespaces.set(entry.ns, entry.value)
+    stage = 'project'
+    return Response.json(configuredIcons(providers, namespaces), { headers: NO_STORE_HEADERS })
+  } catch (error) {
+    try {
+      if (!request?.signal?.aborted && error?.name !== 'AbortError' && error?.code !== 'ABORT_ERR') {
+        console.warn(`[t3-model-picker] purpose=provider-icons stage=${stage} code=unavailable`)
+      }
+    } catch { /* Diagnostics must not change the route response. */ }
+    return Response.json([], { status: 503, headers: NO_STORE_HEADERS })
   }
-  if (providers.length === 0) return []
-  const namespaces = new Map()
-  for (const entry of settings.describe(REDACT_OPTIONS)) namespaces.set(entry.ns, entry.value)
+}
+
+function configuredIcons(providers, namespaces) {
   const result = []
   for (let i = 0; i < providers.length; i += 1) {
     const { provider, settingsNs, settingsPath } = providers[i]
@@ -65,10 +85,7 @@ export function apply(ctx) {
       path: '/api/dsh-t3-model-picker/provider-icons',
       methods: ['GET'],
       requestBody: 'buffered',
-      async fetch() {
-        try { return Response.json(configuredIcons(child), { headers: NO_STORE_HEADERS }) }
-        catch { return Response.json([], { status: 503, headers: NO_STORE_HEADERS }) }
-      },
+      async fetch(request) { return providerIconResponse(child, request) },
     }), 't3-model-picker: provider icon metadata')
   })
 }

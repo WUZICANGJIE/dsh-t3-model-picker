@@ -35,6 +35,15 @@ const groups = [
   { id: B.provider, name: 'Relay', models: [{ id: B.model, name: 'Twin model', reasoning }] },
 ]
 
+function captureWarnings(t, throws = false) {
+  const lines = []
+  t.mock.method(console, 'warn', (...args) => {
+    lines.push(args)
+    if (throws) throw new Error('console unavailable')
+  })
+  return lines
+}
+
 // Only the host directory is simulated. Tests control its catalog / current
 // selection (as another seat or /model would) and the next RPC's actual result.
 function host(current = A) {
@@ -198,6 +207,7 @@ for (const [route, follow, manual] of [
   [AUTO, 'Default', 'High'],
 ]) {
   test(`${follow}: rejected reset retains memory; accepted reset clears it across reload`, async t => {
+    const lines = captureWarnings(t)
     const h = host(route)
     let ui = await mount(t, sessions(h))
     await ui.effort(manual)
@@ -219,6 +229,7 @@ for (const [route, follow, manual] of [
     await ui.expectSwitch(PLAIN, undefined)
     await ui.expectSwitch(route, undefined)
     assert.match(ui.triggers()[0].getAttribute('aria-label'), /Economy/, 'returning uses the latest catalog')
+    assert.deepEqual(lines, [['[t3-model-picker] purpose=effort stage=select code=writer-held']])
   })
 }
 
@@ -253,12 +264,14 @@ test('reset on an implicit current selection drops only its saved route, without
   await ui.expectSwitch(A, undefined)
 })
 
-for (const [name, reply] of [
-  ['Host refusal', refused],
+for (const [name, reply, warning] of [
+  ['Host refusal', refused, 'writer-held'],
   ['no result', () => undefined],
-  ['rejected transport', () => Promise.reject(new Error('connection closed'))],
+  ['aborted selection', () => Promise.reject(new DOMException('cancelled', 'AbortError'))],
+  ['rejected transport', () => Promise.reject(new Error('connection closed')), 'failed'],
 ]) {
   test(`${name} does not replace an earlier successful effort`, async t => {
+    const lines = captureWarnings(t)
     const h = host(A)
     let ui = await mount(t, sessions(h))
     await ui.effort('High')
@@ -270,10 +283,53 @@ for (const [name, reply] of [
     ui = await ui.reload()
     await ui.expectSwitch(PLAIN, undefined)
     await ui.expectSwitch(A, 'high')
+    assert.deepEqual(lines, warning ? [[`[t3-model-picker] purpose=effort stage=select code=${warning}`]] : [])
   })
 }
 
+test('model warnings keep directory failures and selection refusals private even with a broken console', async t => {
+  const lines = captureWarnings(t, true)
+  const h = host(A)
+  h.directory.load = async () => { throw new Error('private directory') }
+  h.next(() => ({ ok: false, error: { code: 'private/code', message: 'private\nBearer secret' } }))
+  const ui = await mount(t, sessions(h))
+  await ui.model(B)
+  assert.equal(ui.panels(), 1)
+  assert.match(ui.doc.querySelector('.t3mp-toast').textContent, /Model selection failed/)
+  assert.deepEqual(lines, [
+    ['[t3-model-picker] purpose=models stage=load code=failed'],
+    ['[t3-model-picker] purpose=models stage=select code=refused'],
+  ])
+})
+
+test('storage warnings omit keys, values and errors without disrupting in-memory favorites or model selection', async t => {
+  const lines = captureWarnings(t)
+  const h = host(PLAIN)
+  let ui = await mount(t, sessions(h))
+  await ui.open()
+  await ui.click(ui.doc.querySelector('.t3mp-star'))
+  const storage = ui.window.localStorage
+  assert.equal(storage.length, 1)
+  storage.setItem(storage.key(0), 'private invalid JSON')
+  ui = await ui.reload()
+  const fail = () => { throw new Error('private model\nAuthorization: secret') }
+  t.mock.method(ui.window.Storage.prototype, 'setItem', fail)
+  t.mock.method(ui.window.Storage.prototype, 'getItem', fail)
+  await ui.open()
+  await ui.click(ui.doc.querySelector('.t3mp-star'))
+  assert.ok(ui.doc.querySelector('.t3mp-star-on'))
+  await ui.expectSwitch(A, undefined)
+  ui.window.dispatchEvent(new ui.window.StorageEvent('storage', { key: null }))
+  assert.deepEqual(lines, [
+    ['[t3-model-picker] purpose=favorites stage=read code=storage'],
+    ['[t3-model-picker] purpose=favorites stage=write code=storage'],
+    ['[t3-model-picker] purpose=effort stage=read code=storage'],
+    ['[t3-model-picker] purpose=provider-icons stage=read code=storage'],
+  ])
+})
+
 test('localStorage failure after Host success reports the unsaved effort without undoing the model selection', async t => {
+  const lines = captureWarnings(t, true)
   const h = host(A)
   let ui = await mount(t, sessions(h))
   await ui.effort('High')
@@ -283,6 +339,7 @@ test('localStorage failure after Host success reports the unsaved effort without
   try {
     await ui.effort('Low')
     assert.ok(quota.mock.callCount() > 0, 'storage really refused this write')
+    assert.deepEqual(lines, [['[t3-model-picker] purpose=effort stage=write code=storage']])
     assert.deepEqual(h.directory.store.getSnapshot().current, { ...A, reasoningEffort: 'low' })
     assert.match(ui.triggers()[0].getAttribute('aria-label'), /Low/, 'selected effort remains in use')
     const notice = ui.doc.querySelector('.t3mp-toast')?.textContent ?? ''
@@ -439,6 +496,27 @@ test('DSH 0.3 availability comes from models.catalog rather than the legacy sess
   assert.match(ui.rail(B.provider).title, /Unavailable/)
 })
 
+test('availability warnings never echo remote codes or messages and keep the last catalog', async t => {
+  const lines = captureWarnings(t)
+  const replies = [
+    () => ({ ok: true, value: { routableProviders: [A.provider] } }),
+    () => ({ ok: false, error: { code: 'private/code', message: 'private\nBearer secret' } }),
+    () => { throw new DOMException('cancelled', 'AbortError') },
+    () => { throw new Error('private transport') },
+  ]
+  let index = 0
+  const ui = await mount(t, sessions(host(A)), [], undefined, async () => replies[index++]())
+  for (let i = 0; i < replies.length; i++) {
+    await ui.open()
+    assert.match(ui.rail(B.provider).title, /Unavailable/)
+    await ui.click(ui.triggers()[0])
+  }
+  assert.deepEqual(lines, [
+    ['[t3-model-picker] purpose=availability stage=catalog code=refused'],
+    ['[t3-model-picker] purpose=availability stage=catalog code=failed'],
+  ])
+})
+
 test('availability badges keep the last answer until a new one arrives', async t => {
   const h = host(A)
   const { promise, resolve } = Promise.withResolvers()
@@ -510,7 +588,11 @@ test('rail uploads and reset change only that provider across glyphs, open seats
   assert.deepEqual([...first.calls, ...second.calls], [], 'editing icons never switches a model')
 })
 
-function hostIconRoute(entries, { dormant = [], unavailable = false } = {}) {
+function hostIconRoute(entries, { dormant = [], unavailable } = {}) {
+  function check(stage) {
+    if (unavailable === stage) throw new Error('privateProvider\nAuthorization: secret')
+    if (unavailable === 'abort') throw new DOMException('cancelled', 'AbortError')
+  }
   let route
   applyHost({
     inject(deps, fn) {
@@ -519,15 +601,21 @@ function hostIconRoute(entries, { dormant = [], unavailable = false } = {}) {
         effect(fn) { fn() },
         connection: { fetch: { register(value) { route = value; return () => {} } } },
         llm: {
-          listProviders: () => Object.keys(entries).filter(id => !dormant.includes(id)).map(id => ({ id })),
-          listConfigurableProviders: () => Object.keys(entries).map(provider => ({
-            provider, settingsNs: 'profiles', settingsPath: ['providers', provider],
-          })),
+          listProviders() {
+            check('providers')
+            return Object.keys(entries).filter(id => !dormant.includes(id)).map(id => ({ id }))
+          },
+          listConfigurableProviders() {
+            check('configurable')
+            return Object.keys(entries).map(provider => ({
+              provider, settingsNs: 'profiles', settingsPath: ['providers', provider],
+            }))
+          },
         },
         settings: {
           describe(options) {
             assert.deepEqual(options, { redactSecrets: true })
-            if (unavailable) throw new Error('must not leak settings errors')
+            check('settings')
             return [{ ns: 'profiles', value: { providers: entries } }]
           },
         },
@@ -557,7 +645,8 @@ test('the plugin list icon is exported and included in the package', () => {
   assert.match(svg, /<svg\b[^>]*viewBox="0 0 36 36"/u)
 })
 
-test('the owner-only route returns only icon keys for active configured endpoints', async () => {
+test('the owner-only route returns only icon keys for active configured endpoints', async t => {
+  const lines = captureWarnings(t)
   const route = hostIconRoute({
     primary: { baseURL: 'https://sample-user:sample-password@API.DEEPSEEK.COM./v1?sample-token=1', headers: { Authorization: 'sample-secret' } },
     secondary: { baseURL: 'https://model-123.api.baseten.co/environments/production/predict' },
@@ -579,9 +668,62 @@ test('the owner-only route returns only icon keys for active configured endpoint
     ['primary', 'deepseek'], ['secondary', 'baseten'], ['local', 'local-inference'],
     ['local2', 'local-inference'], ['local3', 'local-inference'],
   ])
-  const unavailable = await hostIconRoute({ primary: {} }, { unavailable: true }).fetch()
-  assert.equal(unavailable.status, 503)
-  assert.deepEqual(await unavailable.json(), [])
+  assert.deepEqual(await (await hostIconRoute({}).fetch()).json(), [])
+  assert.deepEqual(lines, [], 'missing or unrecognized endpoints are normal')
+})
+
+test('Host warnings identify only the failing icon lookup stage and cannot break the 503', async t => {
+  const lines = captureWarnings(t, true)
+  const entries = { privateProvider: { baseURL: 'https://private.test/?key=secret' } }
+  for (const unavailable of ['providers', 'configurable', 'settings', 'abort']) {
+    const reply = await hostIconRoute(entries, { unavailable }).fetch()
+    assert.equal(reply.status, 503)
+    assert.equal(reply.headers.get('cache-control'), 'no-store')
+    assert.deepEqual(await reply.json(), [])
+  }
+  assert.deepEqual(lines, [
+    ['[t3-model-picker] purpose=provider-icons stage=providers code=unavailable'],
+    ['[t3-model-picker] purpose=provider-icons stage=configurable code=unavailable'],
+    ['[t3-model-picker] purpose=provider-icons stage=settings code=unavailable'],
+  ])
+})
+
+test('an aborted icon request keeps the 503 but silences an ordinary provider error', async t => {
+  const lines = captureWarnings(t)
+  const route = hostIconRoute({}, { unavailable: 'providers' })
+  const url = new URL(route.path, 'http://localhost')
+  const reply = await route.fetch(new Request(url, { signal: AbortSignal.abort() }))
+  assert.equal(reply.status, 503)
+  assert.equal(reply.headers.get('cache-control'), 'no-store')
+  assert.deepEqual(await reply.json(), [])
+  assert.deepEqual(lines, [])
+
+  await route.fetch(new Request(url))
+  assert.deepEqual(lines, [['[t3-model-picker] purpose=provider-icons stage=providers code=unavailable']])
+})
+
+test('icon hint warnings skip absent routes and cancelled fetches, and still allow retries', async t => {
+  const lines = captureWarnings(t)
+  const replies = [
+    () => new Response(null, { status: 403 }),
+    () => new Response(null, { status: 404 }),
+    () => { throw new DOMException('cancelled', 'AbortError') },
+    () => { throw new Error('private request URL') },
+    () => Response.json({ private: 'invalid' }),
+    () => Response.json([[A.provider, 'deepseek']]),
+  ]
+  let index = 0
+  const ui = await mount(t, sessions(host(A)), [], async () => replies[index++]())
+  // The initial fetch happens on mount. Each subsequent open retries once.
+  for (let i = 1; i < replies.length; i++) {
+    await ui.open()
+    await ui.click(ui.triggers()[0])
+  }
+  expectGlyphs(ui, A.provider, 'deepseek', '.t3mp-trigger')
+  assert.deepEqual(lines, [
+    ['[t3-model-picker] purpose=provider-icons stage=fetch code=failed'],
+    ['[t3-model-picker] purpose=provider-icons stage=fetch code=failed'],
+  ])
 })
 
 test('hostname hints and local aliases supply bundled icons everywhere without writing browser preferences', async t => {
@@ -645,9 +787,11 @@ test('OpenRouter appears by name or endpoint with official purple and green SVG 
 })
 
 test('a manual image overrides the automatic icon; load failures and reset fall back without changing the provider', async t => {
+  const lines = captureWarnings(t)
   const h = host({ provider: 'deepseek', model: 'only' })
   h.directory.publish({ groups: [{ id: 'deepseek', name: 'DeepSeek', models: [{ id: 'only', name: 'One' }] }] })
   const ui = await mount(t, sessions(h), [], async () => Response.json([], { status: 503 }))
+  assert.deepEqual(lines, [['[t3-model-picker] purpose=provider-icons stage=fetch code=failed']])
   bitmapBoundary(ui)
   await ui.open()
   expectGlyphs(ui, 'deepseek', 'deepseek')
@@ -689,6 +833,7 @@ test('provider IDs named favorites or effort can still edit their own icon', asy
 })
 
 test('oversize, mislabeled, corrupt and unwritable replacements leave the original icon on screen and on reload', async t => {
+  const lines = captureWarnings(t, true)
   let ui = await mount(t, sessions(host(A)))
   const codec = bitmapBoundary(ui)
   await ui.open()
@@ -722,6 +867,7 @@ test('oversize, mislabeled, corrupt and unwritable replacements leave the origin
   try {
     const notice = await upload(ui, GREEN)
     assert.ok(quota.mock.callCount() > 0, 'valid replacement reached persistence')
+    assert.deepEqual(lines, [['[t3-model-picker] purpose=provider-icons stage=write code=storage']])
     assert.equal(notice?.getAttribute('role'), 'alert', 'quota failure is reported')
     expectGlyphs(ui, A.provider, RED)
   } finally { quota.mock.restore() }

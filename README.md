@@ -17,6 +17,8 @@ dsh plugin --profile web add @wuzicangjie/dsh-t3-model-picker
 
 If the upstream picker or the GitHub version of this fork is already installed as `dsh-t3-model-picker`, remove it first with `dsh plugin --profile web remove dsh-t3-model-picker`. Restart DSH Web after installing the npm package.
 
+For troubleshooting, look for `[t3-model-picker]` in DSH Host stderr (provider icon lookup) or the browser console (picker actions and storage). Warnings contain only fixed `purpose`, `stage` and `code` values and stay local.
+
 ## Trademarks
 
 The provider names and marks bundled in [assets/provider-icons](assets/provider-icons/) are trademarks of their respective owners. They appear here only to identify the provider a model or endpoint belongs to, so the picker can be scanned at a glance. This project is unofficial and is not affiliated with, endorsed by, or sponsored by any of those companies.

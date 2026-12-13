@@ -1,6 +1,6 @@
 {
   "name": "@wuzicangjie/dsh-t3-model-picker",
-  "version": "1.2.5",
+  "version": "1.2.6",
   "description": "Switch models, save favorites and choose reasoning effort.",
   "type": "module",
   "license": "MIT",

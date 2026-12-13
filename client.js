@@ -42,6 +42,14 @@ window.__ModuleLoader__.load({
     /** Dictionary namespace owned by this plugin. */
     const NS = 't3ModelPicker'
 
+    // Only plugin-owned literals go into the line. Inspect errors solely to skip cancellation.
+    function warnFailure(purpose, stage, code, error) {
+      try {
+        if (error?.name === 'AbortError' || error?.code === 'ABORT_ERR') return
+        console.warn(`[t3-model-picker] purpose=${purpose} stage=${stage} code=${code}`)
+      } catch { /* A missing or throwing console must not affect the picker. */ }
+    }
+
     /** Favorites persistence key; the value is a JSON array of `{ provider, model }`. */
     const FAVORITES_KEY = 'dsh.t3-model-picker.favorites.v1'
 
@@ -406,7 +414,7 @@ window.__ModuleLoader__.load({
         const saved = window.localStorage.getItem(effortKey(provider, model.id))
         if (saved !== null && reasoning.efforts.some(level => level.id === saved)) return saved
       } catch (error) {
-        console.warn('[t3-model-picker] effort was not readable:', error)
+        warnFailure('effort', 'read', 'storage', error)
       }
       // Omitting the override lets DSH resolve the model default at call time.
       return undefined
@@ -421,7 +429,7 @@ window.__ModuleLoader__.load({
       } catch (error) {
         // Browser preferences are optional; never turn an accepted host
         // selection into a failed action when storage is disabled or full.
-        console.warn('[t3-model-picker] effort was not persisted:', error)
+        warnFailure('effort', 'write', 'storage', error)
         return false
       }
     }
@@ -444,7 +452,7 @@ window.__ModuleLoader__.load({
         }
         return list
       } catch (error) {
-        console.warn('[t3-model-picker] favorites were not readable:', error)
+        warnFailure('favorites', 'read', 'storage', error)
         return []
       }
     }
@@ -481,7 +489,7 @@ window.__ModuleLoader__.load({
           try {
             window.localStorage.setItem(FAVORITES_KEY, JSON.stringify(nextList))
           } catch (error) {
-            console.warn('[t3-model-picker] favorites were not persisted:', error)
+            warnFailure('favorites', 'write', 'storage', error)
           }
           for (const listener of [...listeners]) listener()
         },
@@ -604,7 +612,7 @@ window.__ModuleLoader__.load({
     function createProviderIconStore() {
       const read = () => parseProviderIcons(window.localStorage.getItem(ICONS_KEY))
       let value = new Map()
-      try { value = read() } catch { /* Storage may be unavailable. Keep the initials. */ }
+      try { value = read() } catch (error) { warnFailure('provider-icons', 'read', 'storage', error) }
       const listeners = new Set()
       const publish = next => { value = next; for (const listener of [...listeners]) listener() }
       return {
@@ -614,7 +622,7 @@ window.__ModuleLoader__.load({
           try {
             const next = read()
             if (!mapsEqual(value, next)) publish(next)
-          } catch { /* Keep the last readable snapshot. */ }
+          } catch (error) { warnFailure('provider-icons', 'read', 'storage', error) }
         },
         set(provider, url) {
           try {
@@ -626,7 +634,11 @@ window.__ModuleLoader__.load({
             if (next.size === 0) window.localStorage.removeItem(ICONS_KEY)
             else window.localStorage.setItem(ICONS_KEY, raw)
             publish(next) // A quota/permission error must not change the on-screen icon.
-          } catch (error) { throw error instanceof IconError ? error : new IconError('icon.storage') }
+          } catch (error) {
+            if (error instanceof IconError) throw error
+            warnFailure('provider-icons', 'write', 'storage', error)
+            throw new IconError('icon.storage')
+          }
         },
       }
     }
@@ -647,6 +659,11 @@ window.__ModuleLoader__.load({
         request = controller
         const read = async () => {
           const response = await window.fetch('api/dsh-t3-model-picker/provider-icons', { signal: controller.signal })
+          // The optional owner-only route may be absent or inaccessible to this viewer.
+          if (response.status === 403 || response.status === 404) {
+            if (request === controller) request = undefined
+            return
+          }
           if (!response.ok) throw new Error('Provider icon hints unavailable')
           const entries = await response.json()
           if (!Array.isArray(entries)) throw new Error('Invalid provider icon hints')
@@ -661,7 +678,11 @@ window.__ModuleLoader__.load({
           }
           publish(next)
         }
-        void read().catch(() => { if (request === controller) request = undefined })
+        void read().catch(error => {
+          if (request !== controller) return
+          request = undefined
+          warnFailure('provider-icons', 'fetch', 'failed', error)
+        })
       }
       const cancel = () => { request?.abort(); request = undefined }
       return {
@@ -704,7 +725,7 @@ window.__ModuleLoader__.load({
             return models ? models.catalog() : ctx.remote.session.modelCatalog()
           })
           .then((response) => {
-            if (!response.ok) throw new Error(`${response.error.code}: ${response.error.message}`)
+            if (!response.ok) return warnFailure('availability', 'catalog', 'refused', response.error)
             const nextSet = new Set(response.value.routableProviders)
             if (value !== null && value.size === nextSet.size) {
               let same = true
@@ -716,7 +737,7 @@ window.__ModuleLoader__.load({
             publish(nextSet)
           })
           .catch((error) => {
-            console.warn('[t3-model-picker] provider availability unavailable:', error)
+            warnFailure('availability', 'catalog', 'failed', error)
           })
           .finally(() => { inflight = undefined })
         return inflight
@@ -2278,6 +2299,7 @@ window.__ModuleLoader__.load({
       }, [close, open, show])
 
       const submit = useCallback(async (selection, onAccepted) => {
+        const purpose = onAccepted ? 'effort' : 'models'
         lastActionRef.current = 'select'
         triggerRef.current?.focus()
         let text
@@ -2289,10 +2311,13 @@ window.__ModuleLoader__.load({
             close(true)
             return
           }
-          text = result.error.code === 'session/writer-held'
+          const busy = result.error.code === 'session/writer-held'
+          warnFailure(purpose, 'select', busy ? 'writer-held' : 'refused', result.error)
+          text = busy
             ? t('error.sessionInUse')
             : t('error.action', { message: `${result.error.code}: ${result.error.message}` })
         } catch (error) {
+          warnFailure(purpose, 'select', 'failed', error)
           text = t('error.action', { message: error?.message ?? String(error) })
         }
         setToast({ seq: ++toastSeq.current, text })
@@ -2753,7 +2778,7 @@ body[data-ds-dark-theme] [data-t3mp-icon-theme="light"] { display: none; }
               available,
               directory: directory.store,
               load: () => {
-                if (available) directory.load().catch(() => { /* surfaced on the store */ })
+                if (available) directory.load().catch(error => warnFailure('models', 'load', 'failed', error))
               },
               select: selection => available
                 ? directory.select(selection)
