@@ -1,4 +1,4 @@
-# dsh-t3-model-picker
+# T3 Model Picker
 
 A model picker for DeepSeek Harness, forked from [yusufameri’s port of the T3 Code picker](https://github.com/yusufameri/dsh-t3-model-picker#readme). See the upstream guide for search, favorites, and keyboard shortcuts.
 

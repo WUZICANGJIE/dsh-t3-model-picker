@@ -77,7 +77,8 @@ jobs:
           assert manifest['name'] == '@wuzicangjie/dsh-t3-model-picker'
           assert manifest['publishConfig']['access'] == 'public'
           expected = {'package.json', 'README.md', 'LICENSE', 'client.js', 'index.js',
-                      'cordis.patch.yml', 'assets/provider-icons/SOURCES.md'}
+                      'cordis.patch.yml', 'icon.svg', 'locale/en.json', 'locale/zh.json',
+                      'assets/provider-icons/SOURCES.md'}
           for key, dest in manifest['exports'].items():
               if not key.startswith('./assets/'):
                   continue

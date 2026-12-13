@@ -1,7 +1,7 @@
 {
   "name": "@wuzicangjie/dsh-t3-model-picker",
-  "version": "1.2.3",
-  "description": "T3 Code's model picker for DeepSeek Harness with per-model reasoning-effort memory, automatic and custom provider icons, favorites and keyboard shortcuts.",
+  "version": "1.2.4",
+  "description": "Switch models, save favorites and choose reasoning effort.",
   "type": "module",
   "license": "MIT",
   "publishConfig": {
@@ -34,6 +34,8 @@
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
+    "./icon": "./icon.svg",
+    "./locale/*.json": "./locale/*.json",
     "./package.json": "./package.json",
     "./assets/provider-icons/baseten-light-8653eb3ada2c.svg": "./assets/provider-icons/baseten-light.svg",
     "./assets/provider-icons/baseten-dark-2279275058e1.svg": "./assets/provider-icons/baseten-dark.svg",
@@ -55,6 +57,8 @@
     "client.js",
     "cordis.patch.yml",
     "assets/provider-icons",
+    "icon.svg",
+    "locale/*.json",
     "README.md",
     "LICENSE"
   ],

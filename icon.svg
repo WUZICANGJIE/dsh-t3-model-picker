@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 36 36" width="36" height="36" fill="none" role="img" aria-label="T3 Model Picker">
+  <defs>
+    <linearGradient id="t3-picker" x1="18" y1="7" x2="18" y2="29" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#54ECE7" />
+      <stop offset="1" stop-color="#658EFF" />
+    </linearGradient>
+  </defs>
+  <g stroke="url(#t3-picker)" stroke-width="2.4" stroke-linecap="round">
+    <path d="M8.4 10.4H12 M16.8 10.4H27.6 M8.4 18H19.2 M24 18H27.6 M8.4 25.6H13.8 M18.6 25.6H27.6" />
+    <circle cx="14.4" cy="10.4" r="2.4" />
+    <circle cx="21.6" cy="18" r="2.4" />
+    <circle cx="16.2" cy="25.6" r="2.4" />
+  </g>
+</svg>

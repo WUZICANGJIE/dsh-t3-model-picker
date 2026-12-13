@@ -537,6 +537,26 @@ function hostIconRoute(entries, { dormant = [], unavailable = false } = {}) {
   return route
 }
 
+test('DSH shows localized plugin names instead of the npm identifier', async () => {
+  const { readFile } = await import('node:fs/promises')
+  const pkg = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(pkg.name, '@wuzicangjie/dsh-t3-model-picker')
+  for (const [locale, title] of Object.entries({ en: 'T3 Model Picker', zh: 'T3 模型选择器' })) {
+    const url = import.meta.resolve(`${pkg.name}/locale/${locale}.json`)
+    const { meta } = JSON.parse(await readFile(new URL(url), 'utf8'))
+    assert.equal(meta?.title, title)
+    assert.ok(meta.description.trim())
+  }
+})
+
+test('the plugin list icon is exported and included in the package', () => {
+  const manifest = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.equal(manifest.exports['./icon'], './icon.svg')
+  assert.ok(manifest.files.includes('icon.svg'))
+  const svg = readFileSync(new URL(import.meta.resolve(`${manifest.name}/icon`)), 'utf8')
+  assert.match(svg, /<svg\b[^>]*viewBox="0 0 36 36"/u)
+})
+
 test('the owner-only route returns only icon keys for active configured endpoints', async () => {
   const route = hostIconRoute({
     primary: { baseURL: 'https://sample-user:sample-password@API.DEEPSEEK.COM./v1?sample-token=1', headers: { Authorization: 'sample-secret' } },
