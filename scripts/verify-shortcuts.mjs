@@ -100,7 +100,7 @@ const GROUPS = [
 const CURRENT = { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'medium' }
 
 /** Boot a page, load the real client half, and hand back what a check needs. */
-export async function boot({ platform = 'Linux', directoryFor, storage = [], fetch, modelCatalog } = {}) {
+export async function boot({ platform = 'Linux', locale = 'en', directoryFor, storage = [], fetch, modelCatalog, models } = {}) {
   const dom = new JSDOM('<!doctype html><html><body></body></html>', {
     url: 'http://localhost/',
     pretendToBeVisual: true,
@@ -143,7 +143,8 @@ export async function boot({ platform = 'Linux', directoryFor, storage = [], fet
   const ctx = {
     effect(fn) { disposers.push(fn()) },
     on() {},
-    locale: { register(_ns, dicts) { dictionary = dicts.en } },
+    locale: { register(_ns, dicts) { dictionary = dicts[locale] } },
+    get(name) { return name === 'remote.models' ? models : undefined },
     remote: { $on() {}, session: { modelCatalog: modelCatalog ?? (() => Promise.resolve(catalog)) } },
     slots: {
       inject(_name, loadSeat) { return loadSeat() },
@@ -317,13 +318,17 @@ async function main() {
   mac.dispose()
 
   console.log('\nWindows and Linux, Ctrl+Shift:')
-  const pc = await boot({ platform: 'Win32' })
+  const pc = await boot({ platform: 'Win32', locale: 'zh' })
   await pc.render(1)
   check('the tooltip advertises Ctrl+Shift+M off macOS', pc.triggers()[0].title.endsWith('Ctrl+Shift+M'), pc.triggers()[0].title)
   await pc.press(MAC)
   check('Cmd+Shift+M does nothing off macOS', pc.panels() === 0, `panels=${pc.panels()}`)
   await pc.press(OTHER)
   check('Ctrl+Shift+M opens the card', pc.panels() === 1, `panels=${pc.panels()}`)
+  await pc.click(pc.window.document.querySelector('.t3mp-effort-row'))
+  const zhBack = pc.window.document.querySelector('.t3mp-back')
+  check('Chinese effort pane uses the short back label', zhBack?.textContent === '返回')
+  await pc.click(zhBack)
   await pc.press(OTHER)
   check('Ctrl+Shift+M closes the card', pc.panels() === 0, `panels=${pc.panels()}`)
 

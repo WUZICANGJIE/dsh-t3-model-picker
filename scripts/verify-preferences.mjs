@@ -50,8 +50,8 @@ function host(current = A) {
   return { directory, calls, next: fn => replies.push(fn) }
 }
 
-async function mount(t, hosts, storage, fetch, modelCatalog) {
-  const page = await boot({ directoryFor: id => hosts.get(id).directory, storage, fetch, modelCatalog })
+async function mount(t, hosts, storage, fetch, modelCatalog, models) {
+  const page = await boot({ directoryFor: id => hosts.get(id).directory, storage, fetch, modelCatalog, models })
   let disposed = false
   const dispose = async () => {
     if (disposed) return
@@ -103,7 +103,7 @@ async function mount(t, hosts, storage, fetch, modelCatalog) {
   const reload = async () => {
     const storage = Object.entries(page.window.localStorage)
     await dispose()
-    return mount(t, hosts, storage, fetch, modelCatalog)
+    return mount(t, hosts, storage, fetch, modelCatalog, models)
   }
   return { ...page, doc, open, rail, model, effort, effortChoice, expectSwitch, reload }
 }
@@ -429,6 +429,14 @@ test('first-load UI appears only after the delay and only inside an empty list',
   assert.equal(ui.doc.querySelector('.t3mp-list .t3mp-status[role="status"]')?.textContent, 'Loading models…')
   await ui.act(async () => h.directory.publish({ groups, current: A, status: 'ready' }))
   assert.equal(ui.doc.querySelector('.t3mp-status'), null)
+})
+
+test('DSH 0.3 availability comes from models.catalog rather than the legacy session', async t => {
+  const models = { catalog: async () => ({ ok: true, value: { routableProviders: [A.provider] } }) }
+  const ui = await mount(t, sessions(host(A)), [], undefined, undefined, models)
+  await ui.open()
+  assert.doesNotMatch(ui.rail(A.provider).title, /Unavailable/)
+  assert.match(ui.rail(B.provider).title, /Unavailable/)
 })
 
 test('availability badges keep the last answer until a new one arrives', async t => {

@@ -185,7 +185,7 @@ window.__ModuleLoader__.load({
       'effort.providerDefault': '默认',
       'effort.follow': '跟随模型默认值',
       'effort.followNamed': '跟随模型默认值（{level}）',
-      'effort.back': '返回模型列表',
+      'effort.back': '返回',
       'warning.groupLoad': '{name} 加载失败：{message}',
       'group.models': '{count} 个模型',
       'shortcut.aria': '快捷键 {label}',
@@ -682,13 +682,13 @@ window.__ModuleLoader__.load({
     /**
      * The Host catalog's routable provider list, which is what marks a
      * provider "Unavailable" in the picker. The shared model directory does
-     * not carry it, so this reads the same `session/modelCatalog` RPC and
+     * not carry it, so this reads the host catalog directly and
      * keeps the last successful answer on screen during a refresh.
      *
-     * @param remote - the client remote service.
+     * @param ctx - the client context.
      * @returns a snapshot store of `Set<string> | null`; null until the first successful read.
      */
-    function createRoutableStore(remote) {
+    function createRoutableStore(ctx) {
       let value = null
       const listeners = new Set()
       let inflight
@@ -699,7 +699,10 @@ window.__ModuleLoader__.load({
       const load = () => {
         if (inflight !== undefined) return inflight
         inflight = Promise.resolve()
-          .then(() => remote.session.modelCatalog())
+          .then(() => {
+            const models = ctx.get('remote.models')
+            return models ? models.catalog() : ctx.remote.session.modelCatalog()
+          })
           .then((response) => {
             if (!response.ok) throw new Error(`${response.error.code}: ${response.error.message}`)
             const nextSet = new Set(response.value.routableProviders)
@@ -2656,7 +2659,8 @@ body[data-ds-dark-theme] [data-t3mp-icon-theme="light"] { display: none; }
      * Required client services: the seat registry, locale, the model faces, and
      * the remote namespaces. `remote.session` is listed because
      * `modelDirectories.directoryFor` runs behind the caller-context tracker,
-     * and because this plugin reads the catalog for provider availability.
+     * and hosts before the catalog migration use it for availability.
+     * Look up `remote.models` optionally so those hosts can still mount the picker.
      */
     const inject = ['slots', 'locale', 'sessions', 'modelDirectories', 'remote', 'remote.session']
 
@@ -2682,7 +2686,7 @@ body[data-ds-dark-theme] [data-t3mp-icon-theme="light"] { display: none; }
         window.addEventListener('storage', refreshIcons)
         return () => { window.removeEventListener('storage', refreshIcons) }
       }, 't3-model-picker: provider icons')
-      const routable = createRoutableStore(ctx.remote)
+      const routable = createRoutableStore(ctx)
       const providerBrands = createProviderBrandStore()
       ctx.effect(() => {
         providerBrands.load()
