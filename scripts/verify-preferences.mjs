@@ -876,6 +876,57 @@ test('oversize, mislabeled, corrupt and unwritable replacements leave the origin
   expectGlyphs(ui, A.provider, RED, '.t3mp-trigger', '.t3mp-rail', '.t3mp-row')
 })
 
+test('the toggle chord checks layout only for candidates in priority order', async t => {
+  const ui = await mount(t, sessions(host(A), host(B), host(PLAIN)))
+  const roots = [...ui.doc.querySelectorAll('.t3mp-root')]
+  const checked = []
+  roots.forEach((root, i) => {
+    root.getClientRects = () => { checked.push(i); return i === 2 ? [] : [{}] }
+  })
+  const toggle = () => ui.press({ ctrlKey: true, shiftKey: true, key: 'M' })
+  await ui.press({ key: 'a' })
+  assert.deepEqual(checked, [])
+  await toggle()
+  assert.equal(ui.triggers()[1].getAttribute('aria-expanded'), 'true')
+  assert.deepEqual(checked, [2, 1])
+  checked.length = 0
+  await toggle()
+  assert.equal(ui.panels(), 0)
+  assert.deepEqual(checked, [1])
+})
+
+test('effort changes refresh the trigger without looking up the same route again', async t => {
+  const h = host(A)
+  const { groups } = h.directory.store.getSnapshot()
+  let reads = 0
+  Object.defineProperty(groups[0].models[0], 'id', { get() { reads += 1; return A.model } })
+  const ui = await mount(t, sessions(h))
+  reads = 0
+  await ui.act(async () => h.directory.publish({ current: { ...A, reasoningEffort: 'high' } }))
+  assert.match(ui.triggers()[0].title, /Twin model · High/)
+  assert.equal(reads, 0)
+  await ui.act(async () => h.directory.publish({ current: PLAIN }))
+  assert.match(ui.triggers()[0].title, /Plain model/)
+})
+
+test('opening a provider leaves other model lists untouched until needed', async t => {
+  const h = host(A)
+  const { groups } = h.directory.store.getSnapshot()
+  let reads = 0
+  const other = groups[1].models[0]
+  Object.defineProperty(other, 'id', { get() { reads += 1; return B.model } })
+  const ui = await mount(t, sessions(h))
+  await ui.open()
+  assert.equal(reads, 0)
+  await ui.click(ui.rail(B.provider))
+  assert.ok(reads > 0)
+  await searchFor(ui, 'twin')
+  const rows = [...ui.doc.querySelectorAll('button[data-t3mp-row]')]
+  assert.deepEqual(rows.map(row => row.dataset.t3mpIndex), ['0', '1', '2'])
+  await ui.press({ ctrlKey: true, key: '3' }, ui.search())
+  assert.deepEqual(h.calls, [B])
+})
+
 test('search ranking preserves tiered scores, favorites boost, non-ASCII and highlight resets', async t => {
   const h = host({ provider: 'alpha', model: 'm1' })
   h.directory.publish({
@@ -979,11 +1030,14 @@ test('large catalogs virtualize flat and grouped lists across scrolling, resizin
   await ui.open()
   const list = ui.doc.querySelector('.t3mp-list')
   // Grow past virtualization threshold while scrolled near bottom: must render visible rows, never blank.
+  let offscreenReads = 0
+  const models = makeModels('m', 250)
+  Object.defineProperty(models[249], 'name', { get() { offscreenReads += 1; return 'M #249' } })
   list.scrollTop = 1600
   await ui.act(async () => {
     h.directory.publish({
       groups: [
-        { id: 'openrouter', name: 'OpenRouter', models: makeModels('m', 250) },
+        { id: 'openrouter', name: 'OpenRouter', models },
         { id: 'openai', name: 'OpenAI', models: makeModels('g', 100) },
       ],
     })
@@ -991,6 +1045,7 @@ test('large catalogs virtualize flat and grouped lists across scrolling, resizin
   let rendered = [...list.querySelectorAll('button[data-t3mp-row] .t3mp-row-name')].map(n => n.textContent)
   assert.ok(rendered.length > 0 && rendered.length < 40, `virtualized window size: ${rendered.length}`)
   assert.ok(rendered.includes('M #40'), 'growing past threshold renders rows at current scrollTop')
+  assert.equal(offscreenReads, 0, 'off-screen rows need no accessible labels yet')
   // Shrink while scrolled at bottom: clamps cleanly without blanking.
   await ui.act(async () => {
     list.scrollTop = 9500

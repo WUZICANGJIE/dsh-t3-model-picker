@@ -285,7 +285,7 @@ window.__ModuleLoader__.load({
     }
 
     /** Tiered tokenized score over one pre-indexed row; null means no match. */
-    function scoreIndexedRow(row, tokens, qm0, qm1, qm2, isFavorite) {
+    function scoreIndexedRow(row, tokens, qm0, qm1, qm2) {
       if ((row.m0 & qm0) !== qm0 || (row.m1 & qm1) !== qm1 || (row.m2 & qm2) !== qm2) return null
       const fields = row.fields
       const lastIdx = fields.length - 1
@@ -329,7 +329,7 @@ window.__ModuleLoader__.load({
         if (best === null) return null
         score += best
       }
-      return isFavorite ? score - FAVORITE_SCORE_BOOST : score
+      return score
     }
 
     // ------------------------------------------------------------- shortcuts
@@ -390,13 +390,18 @@ window.__ModuleLoader__.load({
 
     /** The picker the toggle chord drives, or null when none can take it. */
     function toggleTarget() {
-      let target = null
+      // enabled() can force layout. Check open seats first, then work back
+      // from the most recently mounted closed seat until one is visible.
       for (const picker of mountedPickers) {
-        if (!picker.enabled()) continue
-        if (picker.isOpen()) return picker
-        target = picker
+        if (mountedPickers.size === 1) return picker.enabled() ? picker : null
+        if (picker.isOpen() && picker.enabled()) return picker
       }
-      return target
+      const pickers = [...mountedPickers]
+      for (let i = pickers.length - 1; i >= 0; i -= 1) {
+        const picker = pickers[i]
+        if (!picker.isOpen() && picker.enabled()) return picker
+      }
+      return null
     }
 
     // ------------------------------------------------------- reasoning effort
@@ -1022,61 +1027,49 @@ window.__ModuleLoader__.load({
 
     // -------------------------------------------------------- catalog helpers
 
-    /** Build lightweight catalog structures once per `groups` reference; search/map indices are lazy. */
+    /** Index the rail first. Most opens need rows for only one provider. */
     function buildCatalogIndex(groups) {
-      const allRows = []
-      const rowsByProvider = new Map()
       const providers = []
       const providerMetaById = new Map()
-      let flatIndex = 0
-
-      for (let groupIndex = 0; groupIndex < groups.length; groupIndex += 1) {
-        const group = groups[groupIndex]
-        const provider = group.id
-        const providerName = displayProviderName(group.name)
-        const initials = initialsOf(providerName)
-        const accentStyle = accentStyleOf(provider)
-        const meta = { id: provider, name: providerName, initials, accentStyle }
-        providers.push(meta)
-        providerMetaById.set(provider, meta)
-
-        const models = group.models
-        const groupRows = new Array(models.length)
-        for (let modelIndex = 0; modelIndex < models.length; modelIndex += 1) {
-          const model = models[modelIndex]
-          const key = `${provider}\u0000${model.id}`
-          const ariaBase = model.name && providerName
-            ? `${model.name} · ${providerName}`
-            : (model.name || providerName)
-          const row = {
-            key,
-            provider,
-            providerName,
-            model,
-            groupIndex,
-            modelIndex,
-            flatIndex,
-            ariaBase,
-            fields: null,
-            m0: 0,
-            m1: 0,
-            m2: 0,
-          }
-          flatIndex += 1
-          allRows.push(row)
-          groupRows[modelIndex] = row
+      let offset = 0
+      for (const group of groups) {
+        const name = displayProviderName(group.name)
+        const meta = {
+          id: group.id,
+          name,
+          initials: initialsOf(name),
+          accentStyle: accentStyleOf(group.id),
+          models: group.models,
+          offset,
+          rows: null,
         }
-        rowsByProvider.set(provider, groupRows)
+        providers.push(meta)
+        providerMetaById.set(group.id, meta)
+        offset += group.models.length
       }
+      return { providers, providerMetaById, count: offset, allRows: null, rowByKey: null, searchReady: false }
+    }
 
-      return {
-        allRows,
-        rowsByProvider,
-        providers,
-        providerMetaById,
-        rowByKey: null,
-        searchReady: false,
-      }
+    function ensureProviderRows(meta) {
+      if (meta.rows !== null) return meta.rows
+      const { id: provider, name: providerName, offset } = meta
+      meta.rows = meta.models.map((model, i) => ({
+        key: `${provider}\u0000${model.id}`,
+        provider,
+        providerName,
+        model,
+        flatIndex: offset + i,
+        fields: null,
+        m0: 0,
+        m1: 0,
+        m2: 0,
+      }))
+      return meta.rows
+    }
+
+    function ensureAllRows(index) {
+      if (index.allRows === null) index.allRows = index.providers.flatMap(ensureProviderRows)
+      return index.allRows
     }
 
     const catalogIndexCache = new WeakMap()
@@ -1092,15 +1085,16 @@ window.__ModuleLoader__.load({
     function ensureRowByKey(index) {
       if (index.rowByKey !== null) return index.rowByKey
       const map = new Map()
-      const rows = index.allRows
-      for (let i = 0; i < rows.length; i += 1) map.set(rows[i].key, rows[i])
+      for (const provider of index.providers) {
+        for (const row of ensureProviderRows(provider)) map.set(row.key, row)
+      }
       index.rowByKey = map
       return map
     }
 
     function ensureSearchIndex(index) {
       if (index.searchReady) return
-      const rows = index.allRows
+      const rows = ensureAllRows(index)
       const maskScratch = [0, 0, 0]
       let lastProvider = null
       let providerNorm = ''
@@ -1113,12 +1107,13 @@ window.__ModuleLoader__.load({
           providerNameNorm = normalize(row.providerName)
         }
         const { model, provider, providerName } = row
-        const nameNorm = normalize(model.name)
-        const descNorm = normalize(model.description)
+        const { name, description } = model
+        const nameNorm = normalize(name)
+        const descNorm = normalize(description)
         let combinedRaw = ''
-        if (typeof model.name === 'string' && model.name.length > 0) combinedRaw = model.name
-        if (typeof model.description === 'string' && model.description.length > 0) {
-          combinedRaw = combinedRaw ? `${combinedRaw} ${model.description}` : model.description
+        if (typeof name === 'string' && name.length > 0) combinedRaw = name
+        if (typeof description === 'string' && description.length > 0) {
+          combinedRaw = combinedRaw ? `${combinedRaw} ${description}` : description
         }
         if (typeof provider === 'string' && provider.length > 0) {
           combinedRaw = combinedRaw ? `${combinedRaw} ${provider}` : provider
@@ -1142,14 +1137,14 @@ window.__ModuleLoader__.load({
     }
 
     /** Find the current model and display provider name directly without indexing the full catalog. */
-    function findCurrentEntry(groups, current) {
-      if (current === null) return null
+    function findCurrentEntry(groups, provider, modelId) {
+      if (provider === null) return null
       for (let i = 0; i < groups.length; i += 1) {
         const group = groups[i]
-        if (group.id !== current.provider) continue
+        if (group.id !== provider) continue
         const models = group.models
         for (let j = 0; j < models.length; j += 1) {
-          if (models[j].id === current.model) {
+          if (models[j].id === modelId) {
             return { model: models[j], providerName: displayProviderName(group.name) }
           }
         }
@@ -1183,9 +1178,11 @@ window.__ModuleLoader__.load({
       row, index, isFavorite, isSelected, unavailable, jumpLabelText, disabled,
       image, builtin, accentStyle, initials, unavailableText, favLabel, shortcutTitle,
     }) {
+      const name = row.model.name
+      const ariaBase = name && row.providerName ? `${name} · ${row.providerName}` : (name || row.providerName)
       const ariaLabel = unavailable
-        ? (row.ariaBase ? `${row.ariaBase} · ${unavailableText}` : unavailableText)
-        : row.ariaBase
+        ? (ariaBase ? `${ariaBase} · ${unavailableText}` : unavailableText)
+        : ariaBase
       return h('button', {
         type: 'button',
         role: 'menuitemradio',
@@ -1208,7 +1205,7 @@ window.__ModuleLoader__.load({
               accentStyle,
               initials,
             }),
-            h('span', { className: 't3mp-row-name' }, row.model.name),
+            h('span', { className: 't3mp-row-name' }, name),
             unavailable ? h('span', { className: 't3mp-badge' }, unavailableText) : null,
           ),
         ),
@@ -1345,9 +1342,11 @@ window.__ModuleLoader__.load({
           const scored = []
           for (let i = 0; i < allRows.length; i += 1) {
             const row = allRows[i]
-            const isFav = favoriteKeys.has(row.key)
-            const score = scoreIndexedRow(row, tokens, qm0, qm1, qm2, isFav)
-            if (score !== null) scored.push({ row, score, isFav })
+            const score = scoreIndexedRow(row, tokens, qm0, qm1, qm2)
+            if (score === null) continue
+            const isFav = favoriteKeys.size > 0 && favoriteKeys.has(row.key)
+            // Reuse the ranked entry in its section and in the virtual window.
+            scored.push({ kind: 'row', row, score: isFav ? score - FAVORITE_SCORE_BOOST : score, isFav, index: -1 })
           }
           scored.sort((left, right) => {
             if (left.score !== right.score) return left.score - right.score
@@ -1358,7 +1357,9 @@ window.__ModuleLoader__.load({
           const byProvider = new Map()
           const rows = new Array(scored.length)
           for (let i = 0; i < scored.length; i += 1) {
-            const row = scored[i].row
+            const entry = scored[i]
+            entry.index = i
+            const row = entry.row
             rows[i] = row
             let section = byProvider.get(row.provider)
             if (section === undefined) {
@@ -1366,7 +1367,7 @@ window.__ModuleLoader__.load({
               byProvider.set(row.provider, section)
               sections.push(section)
             }
-            section.items.push({ row, index: i })
+            section.items.push(entry)
           }
           return { grouped: true, sections, rows }
         }
@@ -1374,18 +1375,16 @@ window.__ModuleLoader__.load({
           if (favoriteKeys.size === 0) {
             return { grouped: false, sections: EMPTY_ARRAY, rows: EMPTY_ARRAY }
           }
-          const allRows = catalogIndex.allRows
-          let rows
-          if (favoriteKeys.size * 4 < allRows.length) {
+          const rows = []
+          if (favoriteKeys.size * 4 < catalogIndex.count) {
             const rowByKey = ensureRowByKey(catalogIndex)
-            rows = []
             for (const key of favoriteKeys) {
               const row = rowByKey.get(key)
               if (row !== undefined) rows.push(row)
             }
             if (rows.length > 1) rows.sort((a, b) => a.flatIndex - b.flatIndex)
           } else {
-            rows = []
+            const allRows = ensureAllRows(catalogIndex)
             for (let i = 0; i < allRows.length; i += 1) {
               const row = allRows[i]
               if (favoriteKeys.has(row.key)) rows.push(row)
@@ -1393,7 +1392,8 @@ window.__ModuleLoader__.load({
           }
           return { grouped: false, sections: EMPTY_ARRAY, rows }
         }
-        const groupRows = catalogIndex.rowsByProvider.get(pane) ?? EMPTY_ARRAY
+        const provider = catalogIndex.providerMetaById.get(pane)
+        const groupRows = provider ? ensureProviderRows(provider) : EMPTY_ARRAY
         if (favoriteKeys.size === 0 || groupRows.length <= 1) {
           return { grouped: false, sections: EMPTY_ARRAY, rows: groupRows }
         }
@@ -1471,7 +1471,7 @@ window.__ModuleLoader__.load({
             const entry = secItems[r]
             offsets[k] = y
             rowToFlat[entry.index] = k
-            items[k] = { kind: 'row', row: entry.row, index: entry.index }
+            items[k] = entry
             y += rowH
             k += 1
           }
@@ -1510,9 +1510,8 @@ window.__ModuleLoader__.load({
         }
       }, [])
 
-      const syncVirtualRange = useCallback((scrollTop, forceIncludeFlatIndex = -1, forceSync = false) => {
+      const syncVirtualRange = useCallback((scrollTop, vpHeight, forceIncludeFlatIndex = -1, forceSync = false) => {
         if (virtualLayout === null) return
-        const vpHeight = listRef.current?.clientHeight || DEFAULT_VIEWPORT_HEIGHT
         const next = computeRange(scrollTop, virtualLayout, vpHeight)
         const cur = virtualRangeRef.current
         const needInclude = forceIncludeFlatIndex >= 0
@@ -1555,7 +1554,7 @@ window.__ModuleLoader__.load({
         }
       }, [effectiveHighlight])
 
-      const resetListScroll = useCallback(() => {
+      const resetListScroll = useCallback((queryChanged = false) => {
         activeRowRef.current = null
         // Immediately sync DOM highlight so no-op query/pane updates never
         // leave a stale `.t3mp-row-active` out of sync with `activeRowRef`.
@@ -1564,7 +1563,11 @@ window.__ModuleLoader__.load({
           listRef.current.scrollTop = 0
         }
         const initialEnd = Math.ceil(DEFAULT_VIEWPORT_HEIGHT / (metrics.rowHeight + ROW_GAP)) + VIRTUAL_OVERSCAN
-        if (virtualRangeRef.current.start !== 0 || virtualRangeRef.current.end !== initialEnd) {
+        // A new query reconciles the measured window in layout. At the top,
+        // keep that range instead of bouncing through the default on each key.
+        // For a no-op query or tab click, still trim excess rows after scrolling.
+        const { start, end } = virtualRangeRef.current
+        if (start !== 0 || (end > initialEnd && !queryChanged)) {
           setVirtualRange({ start: 0, end: initialEnd })
         }
       }, [applyHighlightDom, metrics.rowHeight])
@@ -1664,7 +1667,7 @@ window.__ModuleLoader__.load({
         const viewH = listEl.clientHeight || DEFAULT_VIEWPORT_HEIGHT
         const maxScroll = Math.max(0, virtualLayout.totalHeight + LIST_PADDING_Y * 2 - viewH)
         if (listEl.scrollTop > maxScroll) listEl.scrollTop = maxScroll
-        syncVirtualRange(listEl.scrollTop, -1, true)
+        syncVirtualRange(listEl.scrollTop, viewH, -1, true)
       }, [syncVirtualRange, virtualLayout])
 
       // Index mounted row DOM elements when the rendered list changes; measure
@@ -1792,7 +1795,7 @@ window.__ModuleLoader__.load({
           if (itemTop < viewTop) targetScroll = rawTop
           else if (itemBottom > viewTop + viewH) targetScroll = itemBottom + LIST_PADDING_Y - viewH
           if (targetScroll !== viewTop) listEl.scrollTop = targetScroll
-          syncVirtualRange(listEl.scrollTop, flatIdx, true)
+          syncVirtualRange(listEl.scrollTop, viewH, flatIdx, true)
         }
       }
 
@@ -1855,7 +1858,7 @@ window.__ModuleLoader__.load({
 
       const onListScroll = useCallback((event) => {
         if (virtualLayout === null) return
-        syncVirtualRange(event.currentTarget.scrollTop)
+        syncVirtualRange(event.currentTarget.scrollTop, event.currentTarget.clientHeight || DEFAULT_VIEWPORT_HEIGHT)
       }, [syncVirtualRange, virtualLayout])
 
       const onPanelKeyDown = (event) => {
@@ -1913,9 +1916,10 @@ window.__ModuleLoader__.load({
       }, [emptyQuery, searching])
 
       const onSearchChange = useCallback((event) => {
-        resetListScroll()
-        setQuery(event.target.value)
-      }, [resetListScroll])
+        const next = event.target.value
+        resetListScroll(normalize(next) !== normalizedQuery)
+        setQuery(next)
+      }, [normalizedQuery, resetListScroll])
 
       const preventMouseDown = useCallback((event) => { event.preventDefault() }, [])
       const stopMouseDown = useCallback((event) => { event.stopPropagation() }, [])
@@ -2245,7 +2249,11 @@ window.__ModuleLoader__.load({
       const toastSeq = useRef(0)
       const lastActionRef = useRef('load')
 
-      const currentEntry = useMemo(() => findCurrentEntry(groups, current), [groups, current])
+      const currentModel = current?.model
+      const currentEntry = useMemo(
+        () => findCurrentEntry(groups, currentProvider, currentModel),
+        [groups, currentProvider, currentModel],
+      )
       const reasoning = currentEntry?.model.reasoning
       const effectiveEffort = current?.reasoningEffort ?? reasoning?.defaultEffort
       const effortLabel = reasoning === undefined
