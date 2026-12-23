@@ -435,6 +435,345 @@ async function searchFor(ui, text) {
   })
 }
 
+const optionalFailure = { id: 'other', name: 'Optional', message: 'Unstructured message' }
+
+for (const [locale, trigger, path] of [
+  ['zh', '设置模型', '设置 → 模型'],
+  ['en', 'Set up models', 'Settings → Models'],
+]) {
+  test(`empty directory: ${locale} setup replaces the stale route and empty search`, async t => {
+    const h = host({ provider: 'deepseek-official', model: 'deepseek-flash' })
+    h.directory.publish({ groups: [], routable: false, failures: [optionalFailure] })
+    const page = await boot({ directoryFor: () => h.directory, locale })
+    t.after(async () => { await page.unmount(); page.dispose() })
+    await page.render(1)
+    const button = page.triggers()[0]
+    await page.click(button)
+    assert.equal(button.textContent, trigger)
+    assert.doesNotMatch(button.outerHTML, /deepseek-/)
+    const panel = page.window.document.querySelector('[role="dialog"]')
+    assert.ok(panel.textContent.includes(path))
+    assert.equal(page.window.getComputedStyle(panel).height, 'auto')
+    assert.ok(!panel.querySelector('.t3mp-rail, input, .t3mp-empty, .t3mp-warning'))
+    assert.ok(panel.querySelector('details:not([open])')?.textContent.includes(optionalFailure.message))
+    assert.ok(panel.contains(page.window.document.activeElement))
+    await page.press({ key: 'Escape' }, page.window.document.activeElement)
+    assert.equal(page.panels(), 0)
+    assert.deepEqual(h.calls, [])
+  })
+}
+
+test('missing default opens a populated provider; favorites and search have distinct empty states', async t => {
+  const h = host({ provider: 'removed', model: 'old' })
+  h.directory.publish({ failures: [optionalFailure] })
+  const ui = await mount(t, sessions(h))
+  await ui.open()
+  assert.ok(!ui.doc.querySelector('.t3mp-warning'))
+  assert.ok(ui.doc.querySelector('[data-t3mp-row]'))
+  await ui.click(ui.rail('favorites'))
+  assert.match(ui.doc.querySelector('.t3mp-empty').textContent, /favorites/i)
+  await searchFor(ui, 'no matching model')
+  assert.equal(ui.doc.querySelector('.t3mp-empty').textContent, 'No models found')
+})
+
+test('related failures stay visible; other diagnostics and actionable retries are retained', async t => {
+  const h = host(A)
+  let reads = 0
+  const currentFailure = { ...optionalFailure, id: A.provider, name: 'Current' }
+  const activeFailure = { ...optionalFailure, id: B.provider, name: 'Active' }
+  h.directory.publish({ failures: [optionalFailure, currentFailure, activeFailure] })
+  h.directory.load = async () => { reads++ }
+  const ui = await mount(t, sessions(h))
+  await ui.open()
+  const warnings = [...ui.doc.querySelectorAll('.t3mp-warning')].map(node => node.textContent)
+  assert.deepEqual(warnings, ['Current failed to load: Unstructured messageRetry', 'Active failed to load: Unstructured messageRetry'])
+  const details = ui.doc.querySelector('details')
+  await ui.click(details.querySelector('summary'))
+  assert.ok(details.open && details.textContent.includes(optionalFailure.message))
+  await ui.click(details.querySelector('.t3mp-retry'))
+  assert.equal(reads, 2)
+  await ui.act(async () => h.directory.publish({ groups: [], failures: [], status: 'error', error: 'offline' }))
+  assert.match(ui.doc.querySelector('.t3mp-error').textContent, /offline/)
+  assert.ok(!ui.doc.querySelector('.t3mp-setup'))
+  await ui.click(ui.doc.querySelector('.t3mp-error .t3mp-retry'))
+  assert.equal(reads, 3)
+})
+
+const routes = providers => ({ ok: true, value: { routableProviders: providers } })
+
+function wakeClock(t) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 100000 })
+  return async (ui, ms, suspended = false) => ui.act(async () => {
+    if (suspended) t.mock.timers.setTime(Date.now() + ms)
+    t.mock.timers.tick(suspended ? 0 : ms)
+  })
+}
+
+test('foreground sleep wakes closed seats, refreshing both routes and the directory without a click', async t => {
+  const tick = wakeClock(t)
+  const h = host(A)
+  let reads = 0, loads = 0
+  h.directory.load = async () => {
+    if (++loads > 1) h.directory.publish({ groups: [{ ...groups[0], models: [{ id: A.model, name: 'Fresh' }] }] })
+  }
+  const ui = await mount(t, sessions(h, h), [], undefined, async () => routes(++reads === 1 ? [] : [A.provider]))
+  await ui.open()
+  await ui.click(ui.triggers()[0])
+  assert.match(ui.triggers()[0].textContent, /Unavailable/)
+  for (let i = 0; i < 6; i++) await tick(ui, 10000)
+  assert.deepEqual([reads, loads], [1, 1], 'no network polling')
+  await tick(ui, 90000, true)
+  await tick(ui, 1000)
+  assert.deepEqual([reads, loads], [2, 2], 'one read per shared catalog and directory')
+  for (const button of ui.triggers()) {
+    assert.equal(button.querySelector('.t3mp-trigger-label').textContent, 'Fresh')
+    assert.ok(!button.querySelector('.t3mp-badge'))
+  }
+  assert.equal(ui.panels(), 0)
+  assert.deepEqual(h.calls, [])
+})
+
+async function signal(ui, ...names) {
+  await ui.act(async () => {
+    for (const name of names) {
+      const target = ['visibilitychange', 'resume'].includes(name) ? ui.doc : ui.window
+      target.dispatchEvent(new ui.window.Event(name))
+    }
+  })
+}
+
+test('wake refreshes a cached DSH 0.3 catalog once; retry also invalidates the shared ready value', async t => {
+  const tick = wakeClock(t)
+  const first = host(A), second = host(B)
+  let reads = 0
+  let cached = { routableProviders: [], groups: [], failures: [optionalFailure] }
+  const models = { catalog: async () => {
+    reads++
+    return { ok: true, value: { routableProviders: [A.provider, B.provider], groups, failures: [] } }
+  } }
+  let inflight
+  const shared = {
+    refresh() {
+      inflight = models.catalog().then(({ value }) => {
+        cached = value
+        for (const h of [first, second]) h.directory.publish(cached)
+        inflight = undefined
+        return cached
+      })
+    },
+    load: () => inflight ?? Promise.resolve(cached),
+  }
+  for (const h of [first, second]) {
+    h.directory.publish(cached)
+    h.directory.catalog = shared
+    h.directory.load = async () => { await shared.load(); return h.directory.store.getSnapshot() }
+  }
+  const ui = await mount(t, sessions(first, second), [], undefined, undefined, models)
+  assert.equal(ui.triggers()[0].textContent, 'Set up models')
+  await signal(ui, 'focus', 'pageshow', 'visibilitychange', 'resume')
+  await tick(ui, 500)
+  assert.match(ui.triggers()[0].title, /Twin model/)
+  assert.match(ui.triggers()[1].title, /Twin model/)
+  assert.equal(reads, 1)
+  await ui.open()
+  assert.ok(ui.doc.querySelector('[data-t3mp-row]'))
+  await ui.act(async () => first.directory.publish({ groups: [], failures: [optionalFailure] }))
+  await ui.click(ui.doc.querySelector('summary'))
+  const before = reads
+  await ui.click(ui.doc.querySelector('details .t3mp-retry'))
+  assert.equal(reads, before + 1)
+  assert.ok(ui.doc.querySelector('[data-t3mp-row]'))
+  assert.deepEqual(first.calls, [])
+})
+
+test('early wake before network retries failed reads and stale empty successes, then stops', async t => {
+  const tick = wakeClock(t)
+  const lines = captureWarnings(t)
+  const h = host(A)
+  let reads = 0, loads = 0
+  h.directory.load = async () => {
+    loads++
+    if (loads === 1) throw new Error('transport')
+    h.directory.publish({ groups: loads < 3 ? [] : groups })
+  }
+  const ui = await mount(t, sessions(h), [], undefined, async () => {
+    reads++
+    if (reads === 1) return refused()
+    return routes(reads < 3 ? [] : [A.provider])
+  })
+  await signal(ui, 'online', 'focus', 'pageshow')
+  await tick(ui, 500)
+  assert.deepEqual([reads, loads], [1, 1])
+  for (let i = 0; i < 50; i++) await tick(ui, 1000)
+  assert.deepEqual([reads, loads], [3, 3])
+  assert.match(ui.triggers()[0].title, /Twin model/)
+  assert.equal(lines.length, 2)
+})
+
+test('wake attempts are bounded for signed-out users and stop on last seat unmount', async t => {
+  const tick = wakeClock(t)
+  const h = host(A)
+  h.directory.publish({ groups: [] })
+  let reads = 0
+  const ui = await mount(t, sessions(h), [], undefined, async () => { reads++; return routes([]) })
+  await signal(ui, 'resume')
+  for (let i = 0; i < 90; i++) await tick(ui, 1000)
+  assert.ok(reads >= 2 && reads <= 4, `bounded retries: ${reads}`)
+  await signal(ui, 'online')
+  await tick(ui, 500)
+  const before = reads
+  await ui.render(0)
+  await signal(ui, 'focus', 'online')
+  for (let i = 0; i < 30; i++) await tick(ui, 1000)
+  assert.equal(reads, before)
+})
+
+test('reset supersedes a stuck pre-sleep read and stale results cannot disable recovered rows', async t => {
+  const tick = wakeClock(t)
+  const h = host(A)
+  const old = Promise.withResolvers()
+  let reads = 0
+  const ui = await mount(t, sessions(h), [], undefined, async () => {
+    reads++
+    if (reads === 1) return routes([A.provider])
+    if (reads === 2) return old.promise
+    return routes([A.provider, B.provider])
+  })
+  await ui.open()
+  await ui.click(ui.triggers()[0])
+  await ui.open()
+  await ui.click(ui.rail(B.provider))
+  const disabled = () => ui.doc.querySelector('[data-t3mp-row]').disabled
+  assert.ok(disabled())
+  await ui.emit('connection/reset')
+  await signal(ui, 'online', 'focus')
+  await tick(ui, 500)
+  assert.equal(reads, 3)
+  assert.ok(!disabled())
+  await ui.act(async () => { old.resolve(routes([])); await old.promise })
+  assert.ok(!disabled())
+  await ui.click(ui.doc.querySelector('[data-t3mp-row]'))
+  assert.deepEqual(h.calls, [B])
+})
+
+test('no unbounded requests on repeated wake while transport is wedged', async t => {
+  const tick = wakeClock(t)
+  const h = host(A)
+  let reads = 0, loads = 0
+  const stuck = Promise.withResolvers()
+  h.directory.load = async () => { loads++; await stuck.promise }
+  const ui = await mount(t, sessions(h), [], undefined, async () => { reads++; return stuck.promise })
+  for (let i = 0; i < 20; i++) {
+    await signal(ui, 'online', 'focus')
+    await tick(ui, 2000)
+  }
+  assert.equal(reads, 2, 'allow one replacement for a pre-wake read')
+  assert.equal(loads, 1, 'legacy directories cannot discard overlapping writes')
+  await ui.render(0)
+  await ui.act(async () => { stuck.resolve(routes([])); await stuck.promise })
+  await tick(ui, 5000)
+  assert.deepEqual([reads, loads], [2, 1])
+})
+
+test('a wake does not disturb an in-flight selection; recovery resumes after it', async t => {
+  const tick = wakeClock(t)
+  const h = host(A)
+  const request = Promise.withResolvers()
+  h.next(() => request.promise)
+  let loads = 0
+  h.directory.load = async () => { loads++ }
+  const ui = await mount(t, sessions(h))
+  await ui.model(B)
+  assert.equal(h.directory.store.getSnapshot().status, 'selecting')
+  await signal(ui, 'focus')
+  await tick(ui, 500)
+  assert.equal(loads, 1)
+  await ui.act(async () => { request.resolve({ ok: true }); await request.promise })
+  await tick(ui, 3000)
+  assert.equal(loads, 2)
+  assert.deepEqual(h.calls, [B])
+  assert.deepEqual(h.directory.store.getSnapshot().current, B)
+})
+
+test('a stalled first wake read gets a bounded replacement even without another event', async t => {
+  const tick = wakeClock(t)
+  const stuck = Promise.withResolvers()
+  const h = host(A)
+  let reads = 0
+  const ui = await mount(t, sessions(h), [], undefined, async () => {
+    reads++
+    if (reads === 1) return routes([])
+    if (reads === 2) return stuck.promise
+    return routes([A.provider])
+  })
+  await ui.open()
+  await ui.click(ui.triggers()[0])
+  await signal(ui, 'focus')
+  for (let i = 0; i < 35; i++) await tick(ui, 1000)
+  assert.equal(reads, 3)
+  assert.ok(!ui.triggers()[0].querySelector('.t3mp-badge'))
+  await ui.act(async () => { stuck.resolve(routes([])); await stuck.promise })
+  assert.ok(!ui.triggers()[0].querySelector('.t3mp-badge'))
+})
+
+test('provider and credential events refresh closed seats once, including when focus stays put', async t => {
+  const tick = wakeClock(t)
+  const h = host(A)
+  let reads = 0
+  const ui = await mount(t, sessions(h), [], undefined, async () => routes(++reads === 1 ? [] : [A.provider]))
+  await ui.open()
+  await ui.click(ui.triggers()[0])
+  assert.ok(ui.triggers()[0].querySelector('.t3mp-badge'))
+  for (const type of ['llm/models-updated', 'credentials/record-updated', 'credentials/reference-updated']) {
+    await ui.emit(type)
+  }
+  await tick(ui, 500)
+  assert.equal(reads, 2)
+  assert.ok(!ui.triggers()[0].querySelector('.t3mp-badge'))
+})
+
+test('a genuinely empty catalog without diagnostics still offers one retry', async t => {
+  const h = host(A)
+  h.directory.publish({ groups: [] })
+  let loads = 0
+  h.directory.load = async () => {
+    if (++loads === 2) h.directory.publish({ groups })
+  }
+  const ui = await mount(t, sessions(h), [], undefined, async () => routes([A.provider]))
+  await ui.open()
+  const retry = ui.doc.querySelectorAll('.t3mp-retry')
+  assert.equal(retry.length, 1)
+  await ui.click(retry[0])
+  assert.ok(ui.doc.querySelector('[data-t3mp-row]:enabled'))
+  assert.ok(ui.doc.activeElement === ui.search())
+})
+
+test('reopening while a read is pending shares the catalog RPC', async t => {
+  const h = host(A)
+  let reads = 0
+  const pending = Promise.withResolvers()
+  const ui = await mount(t, sessions(h), [], undefined, async () => { reads++; return pending.promise })
+  await ui.open()
+  await ui.click(ui.triggers()[0])
+  await ui.open()
+  assert.equal(reads, 1)
+  await ui.act(async () => { pending.resolve(routes([A.provider])); await pending.promise })
+  assert.match(ui.rail(B.provider).title, /Unavailable/)
+})
+
+test('a directory fault after a refused selection still gets a catalog retry', async t => {
+  captureWarnings(t)
+  const h = host(A)
+  h.next(refused)
+  const ui = await mount(t, sessions(h))
+  await ui.model(B)
+  assert.ok(ui.doc.querySelector('.t3mp-toast'))
+  await ui.act(async () => h.directory.publish({ status: 'loading' }))
+  await ui.act(async () => h.directory.publish({ status: 'error', groups: [], error: 'host offline' }))
+  assert.match(ui.doc.querySelector('.t3mp-error')?.textContent ?? '', /host offline/)
+  assert.ok(ui.doc.querySelector('.t3mp-error .t3mp-retry'))
+})
+
 test('a background catalog refresh keeps existing rows and empty results in place', async t => {
   const h = host(A)
   const ui = await mount(t, sessions(h))

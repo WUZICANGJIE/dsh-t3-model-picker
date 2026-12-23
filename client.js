@@ -138,6 +138,11 @@ window.__ModuleLoader__.load({
       'icon.storage': 'Could not save the change in browser storage.',
       'favorite.add': 'Add to favorites',
       'favorite.remove': 'Remove from favorites',
+      'trigger.setup': 'Set up models',
+      'empty.setup': 'No models available',
+      'empty.guide': 'Connect a provider in Settings → Models.',
+      'status.details': 'Provider details',
+      'empty.favorites': 'No favorites here yet. Star a model to add it.',
       'empty.models': 'No models found',
       'status.loading': 'Loading models…',
       'error.load': 'Catalog failed to load: {message}',
@@ -181,6 +186,11 @@ window.__ModuleLoader__.load({
       'icon.storage': '无法将更改保存到浏览器存储。',
       'favorite.add': '添加收藏',
       'favorite.remove': '取消收藏',
+      'trigger.setup': '设置模型',
+      'empty.setup': '暂无可用模型',
+      'empty.guide': '请前往「设置 → 模型」连接提供方。',
+      'status.details': '提供方详情',
+      'empty.favorites': '暂无可用收藏。为模型加星即可收藏。',
       'empty.models': '没有匹配的模型',
       'status.loading': '正在加载模型…',
       'error.load': '模型目录加载失败：{message}',
@@ -705,53 +715,168 @@ window.__ModuleLoader__.load({
 
     // ---------------------------------------------------------- availability
 
-    /**
-     * The Host catalog's routable provider list, which is what marks a
-     * provider "Unavailable" in the picker. The shared model directory does
-     * not carry it, so this reads the host catalog directly and
-     * keeps the last successful answer on screen during a refresh.
-     *
-     * @param ctx - the client context.
-     * @returns a snapshot store of `Set<string> | null`; null until the first successful read.
-     */
+    /** Keep the last good provider routes while the Host catalog refreshes. */
     function createRoutableStore(ctx) {
       let value = null
       const listeners = new Set()
-      let inflight
-      const publish = (next) => {
+      const mounted = new Map()
+      const loading = new WeakSet()
+      let latest
+      let outstanding = 0
+      let pending
+      let cycle = 0
+      let hostUpdate = false
+
+      const publish = providers => {
+        const next = new Set(providers)
+        if (value?.size === next.size && providers.every(id => value.has(id))) return
         value = next
         for (const listener of [...listeners]) listener()
       }
-      const load = () => {
-        if (inflight !== undefined) return inflight
-        inflight = Promise.resolve()
-          .then(() => {
-            const models = ctx.get('remote.models')
-            return models ? models.catalog() : ctx.remote.session.modelCatalog()
-          })
-          .then((response) => {
-            if (!response.ok) return warnFailure('availability', 'catalog', 'refused', response.error)
-            const nextSet = new Set(response.value.routableProviders)
-            if (value !== null && value.size === nextSet.size) {
-              let same = true
-              for (const id of nextSet) {
-                if (!value.has(id)) { same = false; break }
-              }
-              if (same) return
-            }
-            publish(nextSet)
-          })
-          .catch((error) => {
-            warnFailure('availability', 'catalog', 'failed', error)
-          })
-          .finally(() => { inflight = undefined })
-        return inflight
+
+      // Older directories own their own writes. Never overlap two loads on
+      // one directory, even when a newer catalog can already be requested.
+      const loadDirectory = async entry => {
+        if (loading.has(entry)) return false
+        loading.add(entry)
+        try {
+          await entry.load()
+          return true
+        } catch (error) {
+          warnFailure('models', 'load', 'failed', error)
+          return false
+        } finally { loading.delete(entry) }
+      }
+
+      const read = async (catalog, fresh) => {
+        // DSH 0.3's directory.load() returns a cached ready value. The shared
+        // controller is internal, so feature-detect it. Its refresh invalidates
+        // stale writes and updates all directory stores; load joins the same RPC.
+        if (catalog) {
+          if (fresh) catalog.refresh()
+          return catalog.load()
+        }
+        const models = ctx.get('remote.models')
+        const response = await (models ? models.catalog() : ctx.remote.session.modelCatalog())
+        if (!response.ok) return warnFailure('availability', 'catalog', 'refused', response.error)
+        return response.value
+      }
+
+      const load = async (directory, fresh = false) => {
+        const directories = directory ? [directory] : [...mounted.keys()]
+        if (!directories.length) return false
+        for (const entry of mounted.keys()) {
+          const state = entry.store.getSnapshot()
+          if (state.status === 'selecting' || state.pending) return false
+        }
+        const candidate = directories[0].catalog
+        const shared = typeof candidate?.refresh === 'function' && typeof candidate.load === 'function'
+          ? candidate : null
+        // Neither RPC accepts AbortSignal. Allow a replacement for a hung
+        // pre-sleep operation, but never let a stream of signals pile up reads.
+        if (directory && latest?.pending) {
+          if (!shared) await loadDirectory(directory)
+          return false
+        }
+        if (outstanding >= 2) return false
+        const request = { pending: true }
+        latest = request
+        outstanding++
+        const routes = read(shared, fresh).then(result => {
+          if (!result || latest !== request) return false
+          publish(result.routableProviders)
+          return true
+        }).catch(error => {
+          if (latest === request) warnFailure('availability', 'catalog', 'failed', error)
+          return false
+        }).finally(() => {
+          request.pending = false
+          outstanding--
+        })
+        const loads = shared && (fresh || !directory) ? [] : directories.map(loadDirectory)
+        const results = await Promise.all([routes, ...loads])
+        return latest === request && results.every(Boolean) && value.size > 0 && directories.every(entry => {
+          const state = entry.store.getSnapshot()
+          return state.status === 'ready' && state.groups.length > 0
+            && (!state.current || value.has(state.current.provider))
+        })
+      }
+
+      const cancel = () => {
+        cycle++
+        window.clearTimeout(pending)
+        pending = undefined
+      }
+      const delays = [150, 1500, 5000, 15000]
+      const schedule = attempt => {
+        const id = ++cycle
+        pending = window.setTimeout(async () => {
+          pending = undefined
+          if (document.hidden || !mounted.size) return
+          // The resolver already invalidates its generation on Host events.
+          const fresh = !hostUpdate
+          hostUpdate = false
+          const retry = attempt + 1 < delays.length
+          // A transport restored before the network can hang rather than reject.
+          if (retry) pending = window.setTimeout(() => schedule(attempt + 1), 8000)
+          const ready = await load(undefined, fresh)
+          if (id !== cycle) return
+          cancel()
+          if (retry && !ready) schedule(attempt + 1)
+        }, delays[attempt])
+      }
+      const recover = (fromHost = false) => {
+        cancel()
+        latest = undefined
+        if (document.hidden || !mounted.size) {
+          hostUpdate = false
+          return
+        }
+        if (fromHost) hostUpdate = true
+        schedule(0)
+      }
+      const listen = () => {
+        let last = Date.now()
+        const wake = event => {
+          if (event?.type === 'pageshow' && event.persisted === false) return
+          last = Date.now()
+          recover()
+        }
+        // A foreground laptop can resume without blur, visibility or focus events.
+        const timer = window.setInterval(() => {
+          const now = Date.now()
+          if (now - last > 25000) wake()
+          last = now
+        }, 10000)
+        const signals = [[window, 'focus'], [window, 'pageshow'], [window, 'online'],
+          [document, 'visibilitychange'], [document, 'resume']]
+        for (const [target, type] of signals) target.addEventListener(type, wake)
+        return () => {
+          window.clearInterval(timer)
+          latest = undefined
+          cancel()
+          for (const [target, type] of signals) target.removeEventListener(type, wake)
+        }
       }
       return {
         getSnapshot: () => value,
         subscribe(listener) {
           listeners.add(listener)
           return () => { listeners.delete(listener) }
+        },
+        listen,
+        recover,
+        mount(directory) {
+          mounted.set(directory, (mounted.get(directory) ?? 0) + 1)
+          return () => {
+            const count = mounted.get(directory) - 1
+            if (count) mounted.set(directory, count)
+            else mounted.delete(directory)
+            if (!mounted.size) {
+              latest = undefined
+              cancel()
+            }
+          }
         },
         load,
       }
@@ -800,7 +925,6 @@ window.__ModuleLoader__.load({
     )
     const CHEVRON_DOWN_PATH = h('path', { d: 'm6 9 6 6 6-6' })
     const CHEVRON_RIGHT_PATH = h('path', { d: 'm9 18 6-6-6-6' })
-    const CHEVRON_FALLBACK_EL = makeIcon(CHEVRON_DOWN_PATH, { className: 't3mp-trigger-fallback' })
     const CHEVRON_CLOSED_EL = makeIcon(CHEVRON_DOWN_PATH, { className: 't3mp-chevron' })
     const CHEVRON_OPEN_EL = makeIcon(CHEVRON_DOWN_PATH, { className: 't3mp-chevron t3mp-chevron-open' })
     const EFFORT_CHEVRON_EL = makeIcon(CHEVRON_RIGHT_PATH, { className: 't3mp-effort-chevron' })
@@ -1281,7 +1405,7 @@ window.__ModuleLoader__.load({
       const routableSet = useSnapshot(routable)
       const favSnap = useSnapshot(favorites)
 
-      const [pane, setPane] = useState(initialPane)
+      const [requestedPane, setPane] = useState(initialPane)
       const [query, setQuery] = useState('')
       const [showInitialLoading, setShowInitialLoading] = useState(false)
       // Captured once on panel mount so renders never read synchronous layout.
@@ -1313,6 +1437,12 @@ window.__ModuleLoader__.load({
 
       const catalogIndex = useMemo(() => getCatalogIndex(groups), [groups])
 
+      const compact = catalogIndex.count === 0
+      // An empty or replaced directory can gain providers while the panel is open.
+      const pane = requestedPane === FAVORITES_PANE || (requestedPane === EFFORT_PANE && reasoning)
+        || catalogIndex.providerMetaById.get(requestedPane)?.models.length
+        ? requestedPane
+        : catalogIndex.providers.find(provider => provider.models.length)?.id
       const providerBuiltins = useMemo(() => {
         const map = new Map()
         const providers = catalogIndex.providers
@@ -1634,17 +1764,17 @@ window.__ModuleLoader__.load({
         }
 
         place()
-        searchRef.current?.focus({ preventScroll: true })
+        const target = searchRef.current ?? panel
+        target.focus({ preventScroll: true })
         const focusFrame = window.requestAnimationFrame(() => {
-          if (document.activeElement !== searchRef.current) {
-            searchRef.current?.focus({ preventScroll: true })
-          }
+          if (!panel.contains(document.activeElement)) target.focus({ preventScroll: true })
         })
 
         let triggerObserver = null
         if (typeof window.ResizeObserver === 'function' && triggerRef.current !== null) {
           triggerObserver = new window.ResizeObserver(schedulePlace)
           triggerObserver.observe(triggerRef.current)
+          triggerObserver.observe(panel)
         }
 
         window.addEventListener('scroll', onScroll, { capture: true, passive: true })
@@ -1656,7 +1786,7 @@ window.__ModuleLoader__.load({
           window.removeEventListener('scroll', onScroll, true)
           window.removeEventListener('resize', onResize)
         }
-      }, [panelRef, triggerRef])
+      }, [compact, panelRef, triggerRef])
 
       // Reconcile virtual window whenever `virtualLayout` appears or resizes
       // (e.g. a background catalog refresh grows past VIRTUAL_THRESHOLD or
@@ -2121,7 +2251,12 @@ window.__ModuleLoader__.load({
         ),
       ), [onSearchChange, onSearchKeyDown, query, stopMouseDown, t])
 
-      const showLoadError = !effortPane && state.error !== null && lastActionRef.current === 'load'
+      // Background reloads can follow a selection without reopening the picker.
+      useEffect(() => {
+        if (state.status === 'loading') lastActionRef.current = 'load'
+      }, [state.status, lastActionRef])
+      const showLoadError = !effortPane && state.error !== null
+        && (lastActionRef.current === 'load' || state.routable === null)
       const statusNodes = useMemo(() => {
         const nodes = []
         if (effortPane) {
@@ -2140,16 +2275,41 @@ window.__ModuleLoader__.load({
               h('button', { type: 'button', className: 't3mp-retry', onClick: reload }, t('action.retry')),
             ))
           }
+          if (compact && state.status === 'ready') {
+            nodes.push(h('div', { className: 't3mp-setup', key: 'setup' },
+              h('strong', {}, t('empty.setup')),
+              h('div', {}, t('empty.guide')),
+              !state.failures.length
+                ? h('button', { type: 'button', className: 't3mp-retry', onClick: reload }, t('action.retry'))
+                : null,
+            ))
+          }
+          const other = []
           for (let i = 0; i < state.failures.length; i += 1) {
             const failure = state.failures[i]
+            // DSH supplies no failure code. Keep unrelated diagnostics accessible
+            // without treating an optional, disconnected provider as a banner.
+            if (failure.id !== current?.provider && !routableSet?.has(failure.id)
+              && !catalogIndex.providerMetaById.has(failure.id)
+              && !favSnap.list.some(item => item.provider === failure.id)) {
+              other.push(h('div', { key: failure.id }, t('warning.groupLoad', failure)))
+              continue
+            }
             nodes.push(h('div', { className: 't3mp-warning', key: `failure:${failure.id}` },
               h('span', {}, t('warning.groupLoad', { name: failure.name, message: failure.message })),
               h('button', { type: 'button', className: 't3mp-retry', onClick: reload }, t('action.retry')),
             ))
           }
+          if (other.length) {
+            nodes.push(h('details', { className: 't3mp-details', key: 'details' },
+              h('summary', {}, t('status.details')), other,
+              h('button', { type: 'button', className: 't3mp-retry', onClick: reload }, t('action.retry')),
+            ))
+          }
         }
         return nodes
-      }, [backToModels, effortPane, preventMouseDown, reload, showLoadError, state.error, state.failures, t])
+      }, [backToModels, catalogIndex, compact, current?.provider, effortPane, favSnap, preventMouseDown,
+        reload, routableSet, showLoadError, state.error, state.failures, state.status, t])
 
       const effortRow = useMemo(() => (showEffortRow ? h('button', {
         type: 'button',
@@ -2171,14 +2331,15 @@ window.__ModuleLoader__.load({
 
       return h('div', {
         ref: panelRef,
-        className: 't3mp-panel',
+        className: compact ? 't3mp-panel t3mp-compact' : 't3mp-panel',
+        tabIndex: -1,
         role: 'dialog',
         'aria-label': effortPane ? effortContext ?? t('effort.row') : t('panel.aria'),
         onKeyDown: onPanelKeyDown,
       },
-        rail,
+        compact ? null : rail,
         h('div', { className: rail === null ? 't3mp-main t3mp-main-full' : 't3mp-main' },
-          header,
+          compact ? null : header,
           iconProvider ? h(ProviderIconEditor, {
             key: iconProvider.id,
             provider: iconProvider,
@@ -2187,7 +2348,7 @@ window.__ModuleLoader__.load({
             choosing: choosingIcon,
             t,
           }) : null,
-          statusNodes,
+          compact ? null : statusNodes,
           h('div', {
             ref: listRef,
             className: 't3mp-list scrollable',
@@ -2197,10 +2358,11 @@ window.__ModuleLoader__.load({
             onClick: onListClick,
             onScroll: shouldVirtualize ? onListScroll : undefined,
           },
-            resultNodes,
+            compact ? statusNodes : resultNodes,
             initialLoading && showInitialLoading
               ? h('div', { className: 't3mp-status', role: 'status' }, t('status.loading')) : null,
-            empty ? h('div', { className: 't3mp-empty' }, t('empty.models')) : null,
+            !compact && empty ? h('div', { className: 't3mp-empty' },
+              t(!searching && pane === FAVORITES_PANE ? 'empty.favorites' : 'empty.models')) : null,
           ),
           effortRow,
         ),
@@ -2212,8 +2374,9 @@ window.__ModuleLoader__.load({
      * while closed, subscribing narrowly to its own provider's icon/brand/status.
      */
     function ModelPickerSeat({
-      locked, directory, load, select, favorites, providerIcons, providerBrands, routable, t,
+      locked, directory, source, select, favorites, providerIcons, providerBrands, routable, t,
     }) {
+      useEffect(() => routable.mount(source), [source, routable])
       const state = useSnapshot(directory)
       const groups = state.groups
       const current = state.current
@@ -2262,15 +2425,15 @@ window.__ModuleLoader__.load({
           ? t('effort.providerDefault')
           : reasoning.efforts.find(level => level.id === effectiveEffort)?.name ?? effectiveEffort
 
-      const modelLabel = currentEntry?.model.name
-        ?? (current === null ? t('trigger.fallback') : `${current.provider}/${current.model}`)
+      const setup = state.status === 'ready' && !groups.some(group => group.models.length > 0)
+      const modelLabel = currentEntry?.model.name ?? t(setup ? 'trigger.setup' : 'trigger.fallback')
       const triggerProviderName = currentEntry?.providerName ?? current?.provider ?? ''
       const effortContext = currentEntry !== null
         ? t('effort.forModel', { model: `${currentEntry.providerName} / ${modelLabel}` })
         : undefined
       const triggerLabel = effortLabel === undefined ? modelLabel : `${modelLabel} · ${effortLabel}`
-      const triggerAria = current === null
-        ? t('trigger.fallback')
+      const triggerAria = currentEntry === null
+        ? modelLabel
         : effortLabel === undefined
           ? t('trigger.aria', { model: modelLabel })
           : t('trigger.ariaEffort', { model: modelLabel, effort: effortLabel })
@@ -2281,8 +2444,8 @@ window.__ModuleLoader__.load({
 
       const reload = useCallback(() => {
         lastActionRef.current = 'load'
-        load()
-      }, [load])
+        void routable.load(source, true)
+      }, [routable, source])
 
       const close = useCallback((restoreFocus) => {
         setOpen(false)
@@ -2293,12 +2456,12 @@ window.__ModuleLoader__.load({
         setToast(null)
         triggerRef.current?.focus()
         const hasFavs = favorites.getSnapshot().list.length > 0
-        setInitialPane(hasFavs ? FAVORITES_PANE : (current?.provider ?? FAVORITES_PANE))
+        setInitialPane(hasFavs ? FAVORITES_PANE : current?.provider)
         setOpen(true)
-        reload()
-        routable.load()
+        lastActionRef.current = 'load'
+        void routable.load(source)
         providerBrands.load()
-      }, [current, favorites, providerBrands, reload, routable])
+      }, [current, favorites, providerBrands, routable, source])
 
       /** What the trigger click and the toggle chord both do. */
       const toggle = useCallback(() => {
@@ -2425,7 +2588,7 @@ window.__ModuleLoader__.load({
           disabled: locked,
           onClick: toggle,
         },
-          current !== null
+          currentEntry !== null
             ? h(ProviderGlyph, {
               key: current.provider,
               providerId: current.provider,
@@ -2434,9 +2597,9 @@ window.__ModuleLoader__.load({
               image: triggerCustomIcon,
               builtin: triggerBuiltin,
             })
-            : CHEVRON_FALLBACK_EL,
+            : null,
           h('span', { className: 't3mp-trigger-label' }, modelLabel),
-          triggerUnavailable
+          triggerUnavailable && currentEntry !== null
             ? h('span', { className: 't3mp-badge' }, t('badge.unavailable'))
             : null,
           open ? CHEVRON_OPEN_EL : CHEVRON_CLOSED_EL,
@@ -2497,7 +2660,7 @@ window.__ModuleLoader__.load({
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   display: var(--dsh-composer-model-text-display, block);
 }
-.t3mp-trigger-glyph, .t3mp-trigger-fallback { flex: 0 0 auto; }
+.t3mp-trigger-glyph { flex: 0 0 auto; }
 .t3mp-chevron { flex: 0 0 auto; color: var(--dsw-alias-label-caption); transition: transform 120ms ease; }
 .t3mp-chevron-open { transform: rotate(180deg); }
 
@@ -2522,6 +2685,14 @@ window.__ModuleLoader__.load({
   --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
   font-family: var(--dsw-font-family);
 }
+
+.t3mp-panel.t3mp-compact { width: 288px; height: auto; outline: none; }
+.t3mp-compact .t3mp-list { scrollbar-gutter: auto; padding: 8px 4px; }
+.t3mp-setup { padding: 6px 12px; font-size: 13px; line-height: 1.6; color: var(--dsw-alias-label-secondary); }
+.t3mp-setup strong { display: block; color: var(--dsw-alias-label-primary); font-size: 14px; font-weight: 600; }
+.t3mp-details { padding: 4px 12px; font-size: 12px; line-height: 1.6; color: var(--dsw-alias-label-caption); overflow-wrap: anywhere; }
+.t3mp-details summary { cursor: pointer; }
+.t3mp-details[open] { overflow-y: auto; max-height: 112px; }
 
 .t3mp-rail { width: 44px; flex: 0 0 44px; overflow: hidden; contain: layout style paint; background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 55%, transparent); }
 .t3mp-rail-inner {
@@ -2720,28 +2891,31 @@ body[data-ds-dark-theme] [data-t3mp-icon-theme="light"] { display: none; }
         return () => { window.removeEventListener('storage', refreshIcons) }
       }, 't3-model-picker: provider icons')
       const routable = createRoutableStore(ctx)
+      ctx.effect(routable.listen, 't3-model-picker: wake')
       const providerBrands = createProviderBrandStore()
       ctx.effect(() => {
         providerBrands.load()
         return providerBrands.dispose
       }, 't3-model-picker: provider icon hints')
 
+      const onCatalogChange = () => routable.recover(true)
       const refresh = () => {
-        void routable.load()
+        onCatalogChange()
         providerBrands.refresh()
       }
       ctx.on('connection/reset', () => {
-        void routable.load()
+        routable.recover(true)
         providerBrands.refresh(true)
       })
-      ctx.effect(() => {
-        const off = ctx.remote.$on('llm/adapters-updated', refresh)
-        return typeof off === 'function' ? off : undefined
-      }, 't3-model-picker: adapter updates')
-      ctx.effect(() => {
-        const off = ctx.remote.$on('settings/document-updated', refresh)
-        return typeof off === 'function' ? off : undefined
-      }, 't3-model-picker: settings updates')
+      for (const [event, handler] of [
+        ['llm/adapters-updated', refresh],
+        ['settings/document-updated', refresh],
+        ['llm/models-updated', onCatalogChange],
+        ['credentials/record-updated', onCatalogChange],
+        ['credentials/reference-updated', onCatalogChange],
+      ]) {
+        ctx.effect(() => ctx.remote.$on(event, handler), `t3-model-picker: ${event}`)
+      }
 
       // Cmd/Ctrl+Shift+M opens and closes the card. It has to be
       // document-wide and live while the card is closed, so it lives here
@@ -2762,7 +2936,7 @@ body[data-ds-dark-theme] [data-t3mp-icon-theme="light"] { display: none; }
       }, 't3-model-picker: toggle chord')
 
       // Cache per-directory prop bindings so parent composer re-renders receive
-      // referentially stable `load` / `select` callbacks for React.memo.
+      // referentially stable `select` callbacks for React.memo.
       const seatBindings = new WeakMap()
 
       ctx.slots.inject('conversation.input.model', () => ctx.slots.register({
@@ -2785,9 +2959,7 @@ body[data-ds-dark-theme] [data-t3mp-icon-theme="light"] { display: none; }
             binding = {
               available,
               directory: directory.store,
-              load: () => {
-                if (available) directory.load().catch(error => warnFailure('models', 'load', 'failed', error))
-              },
+              source: directory,
               select: selection => available
                 ? directory.select(selection)
                 : Promise.resolve(undefined),

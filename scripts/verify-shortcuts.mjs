@@ -140,12 +140,17 @@ export async function boot({ platform = 'Linux', locale = 'en', directoryFor, st
   const groups = resolveDirectory('session-1').store.getSnapshot().groups
   const catalog = { ok: true, value: { routableProviders: groups.map(group => group.id) } }
   let seat = null
+  const handlers = new Map()
+  const on = (type, fn) => {
+    handlers.set(type, fn)
+    return () => handlers.delete(type)
+  }
   const ctx = {
     effect(fn) { disposers.push(fn()) },
-    on() {},
+    on,
     locale: { register(_ns, dicts) { dictionary = dicts[locale] } },
     get(name) { return name === 'remote.models' ? models : undefined },
-    remote: { $on() {}, session: { modelCatalog: modelCatalog ?? (() => Promise.resolve(catalog)) } },
+    remote: { $on: on, session: { modelCatalog: modelCatalog ?? (() => Promise.resolve(catalog)) } },
     slots: {
       inject(_name, loadSeat) { return loadSeat() },
       register(options, component) {
@@ -199,6 +204,7 @@ export async function boot({ platform = 'Linux', locale = 'en', directoryFor, st
 
   return {
     window, act, render, press, click, t,
+    emit: type => act(async () => { handlers.get(type)?.() }),
     panels: () => window.document.querySelectorAll('.t3mp-panel').length,
     triggers: () => window.document.querySelectorAll('.t3mp-trigger'),
     expanded: () => window.document.querySelectorAll('.t3mp-trigger[aria-expanded="true"]').length,
