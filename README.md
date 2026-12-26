@@ -1,26 +1,33 @@
 # T3 Model Picker
 
-A model picker for DeepSeek Harness, forked from [yusufameri’s port of the T3 Code picker](https://github.com/yusufameri/dsh-t3-model-picker#readme). See the upstream guide for search, favorites, and keyboard shortcuts.
+**简体中文** · [English](https://github.com/WUZICANGJIE/dsh-t3-model-picker/blob/main/docs/README.en.md)
 
-## What this fork adds
+在 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 输入框里搜索、收藏和切换模型。切回同一提供方的同一模型时，选择器会记住上次用的推理强度。
 
-- **Remember reasoning effort.** Choose a level in the picker. When you switch back to that model with the same provider, the picker restores your choice. Choose **Default** to clear that preference. The picker also follows the default if the saved level is no longer available.
-- **Provider icons.** The picker ships [seven brand marks and a local inference chip](assets/provider-icons/) as transparent SVGs without background tiles. Several marks have separate light and dark variants, including OpenRouter’s purple and lime green. The picker recognizes supported cloud API domains and known provider IDs or names. Known local providers and loopback endpoints use the chip unless they have a brand icon. Unrecognized providers keep their initials. Click **Change icon** in a provider’s tab to override it with a PNG, JPEG, or WebP (up to 2 MiB), or **Reset** to restore the automatic icon. The DSH Host matches configured API addresses locally and sends only icon keys to the picker.
+![展开的模型选择器，显示收藏、提供方和推理强度（示例配置）](https://raw.githubusercontent.com/WUZICANGJIE/dsh-t3-model-picker/main/docs/images/overview.png)
 
-Both preferences stay in your browser. No images are uploaded.
+## 安装
 
-## Install
+如果装过包名为 `dsh-t3-model-picker` 的上游版或旧版，请先运行 `dsh plugin --profile web remove dsh-t3-model-picker`，避免两个选择器同时生效。
 
 ```sh
 dsh plugin --profile web add @wuzicangjie/dsh-t3-model-picker
 ```
 
-If the upstream picker or the GitHub version of this fork is already installed as `dsh-t3-model-picker`, remove it first with `dsh plugin --profile web remove dsh-t3-model-picker`. Restart DSH Web after installing the npm package.
+重启 DSH，刷新网页。
 
-For troubleshooting, look for `[t3-model-picker]` in DSH Host stderr (provider icon lookup) or the browser console (picker actions and storage). Warnings contain only fixed `purpose`, `stage` and `code` values and stay local.
+## 开始使用
 
-## Trademarks
+1. 点输入框下方的模型名称。输入关键词搜索，点星标收藏常用模型。
+2. 选择模型和推理强度。选「默认」可以清除已保存的档位。如果原档位不再可用，选择器也会跟随默认值。
+3. 要自定义图标，选中提供方后点「更换图标」。支持不超过 2 MiB 的 PNG、JPEG 和 WebP 图片，点「恢复默认」即可撤销。
 
-The provider names and marks bundled in [assets/provider-icons](assets/provider-icons/) are trademarks of their respective owners. They appear here only to identify the provider a model or endpoint belongs to, so the picker can be scanned at a glance. This project is unofficial and is not affiliated with, endorsed by, or sponsored by any of those companies.
+## 偏好保存在哪里？
 
-The [MIT license](LICENSE) covers this project's source code only. It does not apply to third-party marks, which remain subject to their owners' terms. Artwork sources are listed in [assets/provider-icons/SOURCES.md](assets/provider-icons/SOURCES.md).
+推理强度和自定义图标保存在当前浏览器。图片不会上传。DSH 在本机匹配提供方地址，只把对应的图标标识发给选择器。
+
+---
+
+[npm](https://www.npmjs.com/package/@wuzicangjie/dsh-t3-model-picker) · [MIT](https://github.com/WUZICANGJIE/dsh-t3-model-picker/blob/main/LICENSE) · [上游项目与快捷键](https://github.com/yusufameri/dsh-t3-model-picker#readme) · [图标来源](https://github.com/WUZICANGJIE/dsh-t3-model-picker/blob/main/assets/provider-icons/SOURCES.md)
+
+本项目基于 yusufameri 的 T3 Code 选择器移植版。MIT 许可仅适用于代码。商标归各自所有者，用于区分提供方；本项目与这些公司无隶属、赞助或背书关系。

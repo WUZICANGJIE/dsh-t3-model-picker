@@ -1,14 +1,31 @@
-# Project instructions
+# T3 Model Picker
 
-## Provider icons
+This fork replaces the DSH Web composer’s model picker. Preserve its package identity, provider icons and per-model reasoning preferences across upstream syncs.
 
-- Ship built-in provider marks as self-contained, transparent vector SVGs. Do not add a background tile, embed a bitmap, redraw a brand mark, or stretch the original aspect ratio. Keep visible paths and strokes inside the SVG `viewBox` and record artwork sources and redistribution terms in [SOURCES.md](assets/provider-icons/SOURCES.md). When a brand supplies light/dark artwork, preserve the original colors and use the same sizing for both variants.
-- Keep the square UI slots fixed: 24 px in the provider rail, 16 px in model rows and the trigger, and 12 px in search headings. Match **the apparent size of the drawn mark**, not the SVG canvas. The default artwork box is 88% of the slot. Use the `data-t3mp-mark` CSS rules in [client.js](client.js) for small, brand-keyed corrections: scale down heavy or solid marks, give sparse marks more room, and offset off-center marks slightly. Do not change row layout, user-uploaded icons, or initials to make a built-in mark fit.
-- For an optical-size pass, measure the visible bounds after trimming transparent padding (SVG bounds or an alpha-channel raster measurement) and check the longest occupied dimension and the apparent weight against the existing set, not just against the slot. For tall, hard-edged marks such as Baseten, aim for about 20 visible px in the 24 px slot, or about 13 px in the 16 px slot. For a mark that looks only slightly large, start by reducing its own `--t3mp-mark-size` by 4 percentage points (about 1 px in the rail); leave its alignment, artwork, and neighboring marks unchanged unless the comparison shows a separate issue. Baseten uses 84% in both themes.
-- Before shipping, compare all built-in marks side by side in a browser on actual dark and light picker surfaces, especially at 24 and 16 px. Check contrast, apparent weight, alignment, and clipping. A successful SVG decode or a matching viewBox size alone is not a visual check. If SVG bytes change, update the corresponding content-hashed URLs in [client.js](client.js) and exports in [package.json](package.json), then run `npm test` and `npm pack --dry-run`.
+## Source and behavior
 
-## Versioning and npm releases
+- `client.js` is editable source, not generated output. `index.js` matches providers on the host. Send only icon keys, never configured endpoint URLs or credentials.
+- Prefer `remote.models` when available. Keep the older session catalog fallback for hosts without that service. A failed catalog request is not an authoritative empty list.
+- On reconnect or wake, refresh both availability and the active session catalog. Ignore stale responses. Do not show unrelated signed-out providers as failures for a working selection.
+- Scope effort to the provider/model pair. Default clears the override. An unavailable level falls back to the default. Preferences and uploaded images stay in the browser.
+- Follow the [provider artwork and sizing rules](assets/provider-icons/SOURCES.md). Update hashed URLs in `client.js` and exports in `package.json` together whenever SVG bytes change.
 
-- Whenever a releasable change (fix, perf improvement, or feature) is prepared for or merged to `main`, bump `version` in both `package.json` and `package-lock.json` (`npm version X.Y.Z --no-git-tag-version`) so `main` does not stay ahead of npm on an old version.
-- Keep the fork's own semver sequence (`1.2.0` onward: patch for fixes, minor for features; see [RELEASING.md](RELEASING.md)). Run `npm test` and check `npm pack --dry-run` before pushing.
-- Publishing runs via `.github/workflows/release.yml` (npm Trusted Publishing) on stable `vX.Y.Z` tags reachable from `origin/main` matching `package.json`. After `main` is updated and approved, push the matching `vX.Y.Z` tag and verify `@wuzicangjie/dsh-t3-model-picker@X.Y.Z` on npm. Never push or tag without explicit approval.
+## Changes and documentation
+
+- Reproduce bugs first and cover the failing behavior. Prefer public host APIs and capability checks over version pins, DOM assumptions, new dependencies or speculative abstractions. Fail closed on uncertain permissions.
+- Use DSH controls and theme tokens. Update Chinese and English UI copy together wherever both are supported. Verify changed controls in a browser in light and dark themes, not just in DOM mocks.
+- Keep [Chinese](README.md) and [English](docs/README.en.md) aligned and linked. Write for first use; keep license, attribution and data-sharing notices. Keep the English file under `docs/` to avoid npm auto-packing a second root README. Refresh `docs/images/overview.png` from the real UI with sample data after material visual changes.
+- Use synthetic credentials and local fixtures. No real accounts, billed calls or telemetry by default. Only log sanitized failure categories, never content, IDs, raw errors or credentials.
+
+## Verification
+
+- Install with `npm ci --ignore-scripts`. Run `npm test` and inspect `npm pack --dry-run`. Check the actual archive against the file list in `.github/workflows/release.yml`.
+- For runtime changes, install the exact `npm pack --ignore-scripts` archive in a disposable Web profile on the requested DSH version. Isolate the working directory and home paths. An active bundle alone is not proof.
+- Check shortcuts, favorites, effort reset, cross-provider selection and recovery after a delayed catalog refresh. Inspect every built-in icon in both themes at actual size.
+
+## Releases
+
+- Preparing a runtime change for `main`? Bump `package.json` and `package-lock.json` together with `npm version patch --no-git-tag-version` for fixes, compatibility, tuning and small features. Do not follow DSH version numbers.
+- Discuss larger features, major refactors or breaking changes before choosing a larger version bump. No separate release for documentation, tests alone or compatibility checks that change no runtime behavior.
+- Never push, tag, publish or change a live installation without explicit approval. A stable `vX.Y.Z` tag on an approved `main` commit triggers npm Trusted Publishing.
+- Follow [RELEASING.md](RELEASING.md) for validation and publishing. Verify `@wuzicangjie/dsh-t3-model-picker` at the exact version and `latest` against the approved tarball. Retry registry reads, not publication.
