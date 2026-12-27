@@ -178,6 +178,10 @@ export async function boot({ platform = 'Linux', locale = 'en', directoryFor, st
       h('span', { className }, icon, h('input', { ...props, ref }))),
     Checkbox: ({ label, checked, onChange }) => h('label', null,
       h('input', { type: 'checkbox', checked, onChange: event => onChange(event.target.checked) }), label),
+    Menu: ({ anchor, open, children, portal }) => {
+      const list = open && h('div', { role: 'menu' }, children)
+      return h('span', null, anchor, portal ? load('react-dom').createPortal(list, window.document.body) : list)
+    },
     MenuSurface: React.forwardRef((props, ref) => h('div', { ...props, ref })),
     ShortcutKeys: ({ keys }) => h('kbd', null, keys.join('')),
     Tag: ({ className, children }) => h('span', { className }, children),

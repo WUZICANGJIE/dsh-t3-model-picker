@@ -34,7 +34,7 @@ window.__ModuleLoader__.load({
     const React = require('react')
     const ReactDOM = require('react-dom')
     const {
-      Button, Checkbox, Input, MenuSurface, ShortcutKeys, Tag,
+      Button, Checkbox, Input, Menu, MenuSurface, ShortcutKeys, Tag,
       IconCheckOutlineRegular, IconChevronDownOutlineRegular, IconChevronLeftOutlineRegular,
       IconChevronRightOutlineRegular, IconSearchOutlineRegular, IconRefreshOutlineRegular,
       IconUploadOutlineRegular, IconWarningOutlineRegular,
@@ -1613,6 +1613,77 @@ window.__ModuleLoader__.load({
       return routes?.has(id) || catalog.providerMetaById.has(id) || saved.list.some(item => item.provider === id)
     }
 
+    function CacheDurationMenu({ t, minutes, onChange }) {
+      const [open, setOpen] = useState(false)
+      const trigger = useRef(null)
+      const rows = useRef([])
+      const field = t('settings.ttl')
+      const label = count => t(count === 1 ? 'settings.minute' : 'settings.minutes', { count })
+      const value = label(minutes)
+
+      function close() {
+        setOpen(false)
+        trigger.current?.focus({ preventScroll: true })
+      }
+
+      function navigate(event, index) {
+        if (event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing) return
+        if (event.key === 'Tab') {
+          // DSH Menu commits on Tab. Start native traversal at the trigger instead.
+          event.stopPropagation()
+          close()
+          return
+        }
+        const length = TTL_OPTIONS.length
+        let next
+        switch (event.key) {
+          case 'ArrowDown': next = (index + 1) % length; break
+          case 'ArrowUp': next = (index + length - 1) % length; break
+          case 'Home': next = 0; break
+          case 'End': next = length - 1; break
+          default: return
+        }
+        event.stopPropagation()
+        event.preventDefault()
+        rows.current[next]?.focus()
+      }
+
+      return h(Menu, {
+        open, portal: true, autoFocus: false, maxVisibleRows: TTL_OPTIONS.length,
+        onClose: () => setOpen(false), returnFocus: () => trigger.current,
+        anchor: h(Button, {
+          ref: trigger, type: 'button', size: 'sm', variant: 'outline', 'data-t3mp-ttl': '',
+          'aria-haspopup': 'menu', 'aria-expanded': open, 'aria-label': `${field}: ${value}`,
+          onClick: () => setOpen(!open),
+          onKeyDown: event => {
+            if (event.altKey || event.ctrlKey || event.metaKey || event.nativeEvent.isComposing) return
+            if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+            event.preventDefault()
+            setOpen(true)
+          },
+        },
+          h('span', { className: 't3mp-ttl-label' }, value),
+          h(IconChevronDownOutlineRegular, { size: 16, 'aria-hidden': true, className: 't3mp-ttl-arrow' }),
+        ),
+      }, h('div', { className: 't3mp-ttl-options', role: 'group', 'aria-label': field },
+        TTL_OPTIONS.map((count, index) => {
+          const checked = minutes === count
+          return h(Button, {
+            key: count, type: 'button', variant: 'ghost', role: 'menuitemradio', 'aria-checked': checked,
+            ref: node => { rows.current[index] = node }, autoFocus: checked, tabIndex: -1,
+            onKeyDown: event => navigate(event, index),
+            onClick: () => {
+              if (!checked) onChange(count)
+              close()
+            },
+          },
+            h('span', { className: 't3mp-ttl-label' }, label(count)),
+            checked ? h(IconCheckOutlineRegular, { size: 14, 'aria-hidden': true }) : null,
+          )
+        }),
+      ))
+    }
+
     function Preferences({ t, routable, providerIcons, providerBrands, favorites }) {
       const { minutes, phase, groups, failures } = useSnapshot(routable.settings)
       const saved = useSnapshot(favorites)
@@ -1632,18 +1703,13 @@ window.__ModuleLoader__.load({
         h('section', null,
           h('div', { className: 't3mp-setting-row' },
             h('span', { className: 't3mp-grow' }, t('settings.ttl')),
-            // Menu commits its auto-focused first item on Tab, even without a choice.
-            h('span', { className: 't3mp-ttl-field' },
-              h('select', {
-                'data-t3mp-ttl': '', 'aria-label': t('settings.ttl'), value: minutes,
-                onChange: event => {
-                  setManual(false)
-                  setStorageError(!routable.settings.setMinutes(Number(event.target.value)))
-                },
-              }, TTL_OPTIONS.map(count => h('option', { key: count, value: count },
-                t(count === 1 ? 'settings.minute' : 'settings.minutes', { count })))),
-              h(IconChevronDownOutlineRegular, { size: 16, className: 't3mp-ttl-arrow' }),
-            ),
+            h(CacheDurationMenu, {
+              t, minutes,
+              onChange: next => {
+                setManual(false)
+                setStorageError(!routable.settings.setMinutes(next))
+              },
+            }),
             h(Button, {
               size: 'sm', variant: 'outline', icon: REFRESH_ICON_EL, 'data-t3mp-refresh': '', disabled: loading,
               onClick: refresh,
@@ -3253,7 +3319,7 @@ window.__ModuleLoader__.load({
 .t3mp-details .t3mp-retry { height: 34px; border-radius: var(--dsw-radius-lg, 16px); }
 .t3mp-setting-row { display: flex; align-items: center; gap: 12px; padding: 6px 0; overflow-wrap: anywhere; }
 .t3mp-settings [data-t3mp-provider] > .t3mp-setting-row { padding-block: 4px; }
-.t3mp-setting-row :is(button, .t3mp-filter, [data-t3mp-ttl]) { border-radius: var(--dsw-radius-lg, 16px); }
+.t3mp-setting-row :is(button, .t3mp-filter) { border-radius: var(--dsw-radius-lg, 16px); }
 .t3mp-settings .t3mp-grow { flex: 1; min-width: 0; }
 .t3mp-settings .t3mp-filter { box-sizing: border-box; height: 34px; padding-inline: 10px; }
 .t3mp-filter input { padding-inline: 0; }
@@ -3261,28 +3327,29 @@ window.__ModuleLoader__.load({
   box-sizing: border-box; flex: none; width: var(--t3mp-action-width); height: 34px; padding-inline: 0; font-size: 13px;
 }
 .t3mp-settings [data-t3mp-saved-only] { display: flex; align-items: center; }
-.t3mp-ttl-field { display: grid; align-items: center; flex: none; }
 .t3mp-settings [data-t3mp-ttl] {
-  grid-area: 1 / 1; appearance: none; padding-inline: 11px 32px;
-  cursor: pointer; border: 1px solid var(--dsw-alias-border-l3);
-  background: var(--dsw-alias-bg-base); color: inherit; font: inherit;
+  justify-content: space-between; padding-inline: 11px 8px; border-radius: 16px; font: inherit;
 }
-.t3mp-ttl-arrow { grid-area: 1 / 1; justify-self: end; margin-inline-end: 9px; pointer-events: none; }
+.t3mp-ttl-arrow { flex: none; pointer-events: none; }
+.t3mp-ttl-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.t3mp-ttl-options { width: min(144px, calc(100vw - 32px)); }
+.t3mp-ttl-options button {
+  width: 100%; height: 34px; padding-inline: 10px; justify-content: space-between; text-align: start;
+}
 @media (forced-colors: active) {
-  .t3mp-settings [data-t3mp-ttl] { appearance: auto; padding-inline: 7px; }
-  .t3mp-ttl-arrow { display: none; }
+  .t3mp-ttl-options button:focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
 }
 /* Paint the native outline on the border, not one pixel inside the control. */
-.t3mp-settings :is([data-t3mp-refresh], [data-t3mp-icon-change], [data-t3mp-icon-reset]) {
+.t3mp-settings :is([data-t3mp-ttl], [data-t3mp-refresh], [data-t3mp-icon-change], [data-t3mp-icon-reset]) {
   border-color: var(--dsh-button-outline-color, var(--dsw-alias-border-l3)); box-shadow: none;
 }
 .t3mp-settings [data-t3mp-icon-reset] { flex: none; height: 34px; font-size: 13px; }
 .t3mp-settings [data-t3mp-clear] { flex: none; white-space: nowrap; }
-.t3mp-settings [data-t3mp-ttl]:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
 .t3mp-settings :is([data-t3mp-icon-change], [data-t3mp-icon-reset]) svg { display: none; }
 .t3mp-pages { justify-content: flex-end; font-variant-numeric: tabular-nums; }
 .t3mp-settings .t3mp-provider-toggle {
-  display: flex; align-items: center; flex: 1; min-width: 0; gap: 8px; padding: 0;
+  display: flex; align-items: center; flex: 1; min-width: 0; gap: 8px;
+  box-sizing: border-box; padding-block: 0; padding-inline: 8px 12px; border-radius: 16px;
   text-align: left; height: 34px; font-size: 14px;
 }
 .t3mp-settings [data-t3mp-provider] .t3mp-grow, .t3mp-saved-level {

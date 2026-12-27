@@ -680,15 +680,15 @@ test('TTL uses 0.4 public refresh/read, rejects an error with a retained value, 
 })
 
 async function chooseTTL(ui, field, value) {
-  assert.equal(field.tagName, 'SELECT')
-  assert.deepEqual([...field.options].map(option => option.textContent),
-    ['1 minute', '5 minutes', '15 minutes', '30 minutes', '60 minutes'])
   field.focus()
   assert.ok(!(await ui.press({ key: 'Tab' }, field)).defaultPrevented)
-  await ui.act(async () => {
-    field.value = value
-    field.dispatchEvent(new ui.window.Event('change', { bubbles: true }))
-  })
+  await ui.click(field)
+  const rows = [...ui.doc.querySelectorAll('[role=menu] [role=menuitemradio]')]
+  assert.deepEqual(rows.map(row => row.textContent),
+    ['1 minute', '5 minutes', '15 minutes', '30 minutes', '60 minutes'])
+  await ui.click(rows.find(row => row.textContent.startsWith(`${value} `)))
+  assert.equal(field.getAttribute('aria-expanded'), 'false')
+  assert.ok(ui.doc.activeElement === field)
 }
 
 test('bundle settings without a session: localized TTL, persisted choice and one immediate refresh with safe failure', async t => {
@@ -709,17 +709,14 @@ test('bundle settings without a session: localized TTL, persisted choice and one
   assert.ok(!ui.doc.querySelector('.t3mp-settings'))
   await ui.settings()
   const ttl = () => ui.doc.querySelector('[data-t3mp-ttl]')
-  assert.equal(ttl().tagName, 'SELECT')
-  assert.equal(ttl().selectedOptions[0].textContent, '5 minutes')
-  assert.equal(ttl().value, '5')
-  assert.equal(ttl().getAttribute('aria-label'), 'Model list cache duration')
+  assert.equal(ttl().textContent, '5 minutes')
+  assert.equal(ttl().getAttribute('aria-label'), 'Model list cache duration: 5 minutes')
   await chooseTTL(ui, ttl(), '1')
   ui = await ui.reload()
   await ui.render(0)
   await ui.settings('page', 'zh')
-  assert.equal(ttl().value, '1')
-  assert.equal(ttl().getAttribute('aria-label'), '模型列表缓存时间')
-  assert.equal(ttl().selectedOptions[0].textContent, '1 分钟')
+  assert.equal(ttl().textContent, '1 分钟')
+  assert.equal(ttl().getAttribute('aria-label'), '模型列表缓存时间: 1 分钟')
   const button = ui.doc.querySelector('[data-t3mp-refresh]')
   assert.equal(button.textContent, '立即刷新')
   await ui.click(button)
@@ -738,15 +735,52 @@ function providerToggle(ui, id) {
   return group?.querySelector('button[aria-expanded]')
 }
 
-test('cache duration stays a native select with a decorative click-through arrow', async t => {
-  const ui = await mount(t, sessions(host(A)))
+test('TTL menu focuses the checked duration and never commits navigation or re-selection', async t => {
+  const key = 'dsh.t3-model-picker.catalog-ttl.v1'
+  let reads = 0
+  const catalog = async () => {
+    reads++
+    return { ok: true, value: { groups, routableProviders: [A.provider], failures: [] } }
+  }
+  const ui = await mount(t, sessions(host()), [[key, '15']], undefined, catalog)
+  const writes = t.mock.method(ui.window.Storage.prototype, 'setItem')
   await ui.settings()
-  const select = ui.doc.querySelector('[data-t3mp-ttl]')
-  assert.equal(select.tagName, 'SELECT')
-  const arrow = select.nextElementSibling
-  assert.equal(arrow?.tagName, 'svg')
-  assert.equal(arrow.getAttribute('aria-hidden'), 'true')
+  const field = ui.doc.querySelector('[data-t3mp-ttl]')
+  assert.equal(field.tagName, 'BUTTON')
+  assert.equal(field.type, 'button')
+  assert.equal(field.getAttribute('aria-haspopup'), 'menu')
+  assert.equal(field.getAttribute('aria-expanded'), 'false')
+  const arrow = field.querySelector('svg')
+  assert.equal(arrow?.getAttribute('aria-hidden'), 'true')
   assert.equal(ui.window.getComputedStyle(arrow).pointerEvents, 'none')
+
+  for (const shiftKey of [false, true]) {
+    await ui.click(field)
+    assert.equal(field.getAttribute('aria-expanded'), 'true')
+    const group = ui.doc.querySelector('[role=menu] [role=group]')
+    assert.equal(group.getAttribute('aria-label'), 'Model list cache duration')
+    const rows = [...group.querySelectorAll('button[role=menuitemradio]')]
+    assert.ok(rows.every(row => row.type === 'button' && row.tabIndex === -1))
+    assert.deepEqual(rows.map(row => row.getAttribute('aria-checked')), ['false', 'false', 'true', 'false', 'false'])
+    assert.ok(ui.doc.activeElement === rows[2])
+    for (const [key, index] of [['End', 4], ['ArrowDown', 0], ['ArrowUp', 4], ['Home', 0]]) {
+      assert.ok((await ui.press({ key }, ui.doc.activeElement)).defaultPrevented)
+      assert.ok(ui.doc.activeElement === rows[index])
+      assert.equal(rows[2].getAttribute('aria-checked'), 'true')
+    }
+    // Native Tab traversal starts back at the trigger, not in the portal.
+    assert.ok(!(await ui.press({ key: 'Tab', shiftKey }, ui.doc.activeElement)).defaultPrevented)
+    assert.ok(ui.doc.activeElement === field)
+    assert.equal(field.getAttribute('aria-expanded'), 'false')
+  }
+  await chooseTTL(ui, field, '15')
+  assert.equal(writes.mock.callCount(), 0)
+  await chooseTTL(ui, field, '60')
+  assert.deepEqual(writes.mock.calls.map(call => call.arguments), [[key, '60']])
+  assert.equal(reads, 1)
+  await ui.press({ key: 'ArrowDown' }, field)
+  assert.equal(ui.doc.activeElement.textContent, '60 minutes')
+  assert.equal(ui.doc.activeElement.getAttribute('aria-checked'), 'true')
 })
 
 test('settings keep the cache, filter and provider controls the same height', async t => {
@@ -760,6 +794,15 @@ test('settings keep the cache, filter and provider controls the same height', as
   }
   const search = ui.doc.querySelector('.t3mp-settings input[type=search]')
   assert.equal(ui.window.getComputedStyle(search.parentElement).height, '34px')
+})
+
+test('provider toggles reserve the arrow and count insets even before hover', async t => {
+  const ui = await mount(t, sessions(host(A)))
+  await ui.settings()
+  const style = ui.window.getComputedStyle(providerToggle(ui, A.provider))
+  assert.equal(style.paddingInline, '8px 12px')
+  assert.equal(style.boxSizing, 'border-box')
+  assert.equal(style.borderRadius, '16px')
 })
 
 test('provider settings start folded, disambiguate duplicate names and keep icon actions independent', async t => {
@@ -1160,7 +1203,7 @@ test('bundle controls localize icon validation and storage errors, keeping the p
   const ui = await mount(t, sessions(h), [['dsh.t3-model-picker.catalog-ttl.v1', '999']])
   await ui.settings('page', 'zh')
   const ttl = ui.doc.querySelector('[data-t3mp-ttl]')
-  assert.equal(ttl.value, '5')
+  assert.equal(ttl.textContent, '5 分钟')
   const imageButton = ui.doc.querySelector('[data-t3mp-icon-change]')
   assert.match(imageButton.getAttribute('aria-label'), /更换.*图标/)
   assert.match(imageButton.title, /选择本地/)
@@ -1176,7 +1219,7 @@ test('bundle controls localize icon validation and storage errors, keeping the p
   t.mock.method(ui.window.Storage.prototype, 'setItem', fail)
   t.mock.method(ui.window.Storage.prototype, 'removeItem', fail)
   await chooseTTL(ui, ttl, '30')
-  assert.equal(ttl.value, '5')
+  assert.equal(ttl.textContent, '5 minutes')
   await ui.click(clear)
   assert.ok(ui.doc.querySelector('[data-t3mp-clear]'))
   assert.equal([...ui.doc.querySelectorAll('[role=alert]')].filter(n => /Could not save/.test(n.textContent)).length, 2)
