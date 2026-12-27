@@ -457,13 +457,58 @@ for (const [locale, trigger, path] of [
     assert.ok(panel.textContent.includes(path))
     assert.equal(page.window.getComputedStyle(panel).height, 'auto')
     assert.ok(!panel.querySelector('.t3mp-rail, input, .t3mp-empty, .t3mp-warning'))
-    assert.ok(panel.querySelector('details:not([open])')?.textContent.includes(optionalFailure.message))
+    assert.ok(!panel.querySelector('details'))
+    assert.ok(!panel.textContent.includes(optionalFailure.message))
+    assert.equal(panel.querySelectorAll('.t3mp-setup .t3mp-retry').length, 1)
     assert.ok(panel.contains(page.window.document.activeElement))
     await page.press({ key: 'Escape' }, page.window.document.activeElement)
     assert.equal(page.panels(), 0)
     assert.deepEqual(h.calls, [])
   })
 }
+
+for (const dismissEarly of [false, true]) {
+  test(`Escape closes the empty picker ${dismissEarly ? 'during' : 'after'} retry`, async t => {
+    const h = host(A)
+    h.directory.publish({ groups: [], routable: false, failures: [optionalFailure] })
+    const ui = await mount(t, sessions(h))
+    await ui.open()
+    // Let the initial focus frame finish before activating Retry.
+    await new Promise(resolve => ui.window.requestAnimationFrame(resolve))
+    const pending = Promise.withResolvers()
+    h.directory.load = async () => {
+      h.directory.publish({ status: 'loading' })
+      await pending.promise
+      h.directory.publish({ status: 'ready' })
+    }
+    const panel = ui.doc.querySelector('.t3mp-panel')
+    const retry = panel.querySelector('.t3mp-setup .t3mp-retry')
+    // jsdom does not perform Tab or the default button activation for Enter.
+    retry.focus()
+    await ui.click(retry)
+    assert.equal(h.directory.store.getSnapshot().status, 'loading')
+    if (!dismissEarly) {
+      await ui.act(async () => pending.resolve())
+      assert.ok(panel.querySelector('.t3mp-setup .t3mp-retry'))
+    }
+    assert.ok(panel.contains(ui.doc.activeElement), 'retry keeps focus in the picker')
+    await ui.press({ key: 'Escape' }, ui.doc.activeElement)
+    assert.equal(ui.panels(), 0)
+    if (dismissEarly) await ui.act(async () => pending.resolve())
+    assert.ok(ui.doc.activeElement === ui.triggers()[0])
+  })
+}
+
+test('picker rail and search share a control height without changing the model row stride', async t => {
+  const ui = await mount(t, sessions(host(A)))
+  await ui.open()
+  const style = selector => ui.window.getComputedStyle(ui.doc.querySelector(selector))
+  assert.equal(style('.t3mp-search-input').height, '34px')
+  assert.equal(style('.t3mp-rail-button').height, '34px')
+  assert.equal(style('.t3mp-rail-button').width, '34px')
+  assert.equal(style('.t3mp-row').height, '38px')
+  assert.equal(style('.t3mp-model-row + .t3mp-model-row').marginTop, '2px')
+})
 
 test('missing default opens a populated provider; favorites and search have distinct empty states', async t => {
   const h = host({ provider: 'removed', model: 'old' })
@@ -478,7 +523,7 @@ test('missing default opens a populated provider; favorites and search have dist
   assert.equal(ui.doc.querySelector('.t3mp-empty').textContent, 'No models found')
 })
 
-test('related failures stay visible; other diagnostics and actionable retries are retained', async t => {
+test('related failures and actionable retries stay in the picker without unrelated diagnostics', async t => {
   const h = host(A)
   let reads = 0
   const currentFailure = { ...optionalFailure, id: A.provider, name: 'Current' }
@@ -489,16 +534,55 @@ test('related failures stay visible; other diagnostics and actionable retries ar
   await ui.open()
   const warnings = [...ui.doc.querySelectorAll('.t3mp-warning')].map(node => node.textContent)
   assert.deepEqual(warnings, ['Current failed to load: Unstructured messageRetry', 'Active failed to load: Unstructured messageRetry'])
-  const details = ui.doc.querySelector('details')
-  await ui.click(details.querySelector('summary'))
-  assert.ok(details.open && details.textContent.includes(optionalFailure.message))
-  await ui.click(details.querySelector('.t3mp-retry'))
+  assert.ok(!ui.doc.querySelector('.t3mp-panel details'))
+  await ui.click(ui.doc.querySelector('.t3mp-warning .t3mp-retry'))
   assert.equal(reads, 2)
   await ui.act(async () => h.directory.publish({ groups: [], failures: [], status: 'error', error: 'offline' }))
   assert.match(ui.doc.querySelector('.t3mp-error').textContent, /offline/)
   assert.ok(!ui.doc.querySelector('.t3mp-setup'))
   await ui.click(ui.doc.querySelector('.t3mp-error .t3mp-retry'))
   assert.equal(reads, 3)
+})
+
+test('cache settings disclose unrelated provider failures and retry only on request', async t => {
+  const h = host({ provider: 'current', model: 'missing' })
+  const favorite = { provider: 'starred', model: 'saved' }
+  const failures = [optionalFailure, ...['current', 'starred', 'routable', A.provider].map(id => ({
+    id, name: id, message: 'Related failure',
+  }))]
+  h.directory.publish({ failures })
+  const value = { groups, failures, routableProviders: ['routable'] }
+  const pending = Promise.withResolvers()
+  let reads = 0
+  const ui = await mount(t, sessions(h), [
+    ['dsh.t3-model-picker.favorites.v1', JSON.stringify([favorite])],
+  ], undefined, async () => ++reads === 1 ? { ok: true, value } : pending.promise)
+  await ui.open()
+  await ui.settings()
+  const panel = ui.doc.querySelector('.t3mp-panel')
+  assert.ok(!panel.querySelector('details'))
+  assert.ok(!panel.textContent.includes(optionalFailure.name))
+  const warnings = [...panel.querySelectorAll('.t3mp-warning')].map(node => node.textContent)
+  assert.deepEqual(warnings, failures.slice(1).map(failure => `${failure.name} failed to load: Related failureRetry`))
+  const cache = ui.doc.querySelector('[data-t3mp-ttl]').closest('section')
+  const details = cache.querySelector('details')
+  assert.ok(details && !details.open)
+  await ui.click(details.querySelector('summary'))
+  assert.ok(details.open)
+  assert.match(details.textContent, /Optional failed to load: Unstructured message/)
+  assert.doesNotMatch(details.textContent, /Related failure/)
+  await ui.settings('page', 'zh')
+  assert.match(details.textContent, /Optional 加载失败：Unstructured message/)
+  assert.equal(reads, 1, 'opening settings and disclosure reuse the catalog')
+  const retry = details.querySelector('button')
+  assert.equal(retry.textContent, '重试')
+  await ui.click(retry)
+  assert.ok(retry.disabled && cache.querySelector('[data-t3mp-refresh]').disabled)
+  await ui.click(retry)
+  assert.equal(reads, 2)
+  await ui.act(async () => pending.resolve({ ok: true, value: { ...value, failures: [] } }))
+  assert.ok(!cache.querySelector('details'))
+  assert.equal(reads, 2)
 })
 
 const routes = providers => ({ ok: true, value: { routableProviders: providers } })
@@ -595,7 +679,12 @@ test('TTL uses 0.4 public refresh/read, rejects an error with a retained value, 
   assert.deepEqual(warnings, [['[t3-model-picker] purpose=availability stage=catalog code=failed']])
 })
 
-async function changeValue(ui, field, value) {
+async function chooseTTL(ui, field, value) {
+  assert.equal(field.tagName, 'SELECT')
+  assert.deepEqual([...field.options].map(option => option.textContent),
+    ['1 minute', '5 minutes', '15 minutes', '30 minutes', '60 minutes'])
+  field.focus()
+  assert.ok(!(await ui.press({ key: 'Tab' }, field)).defaultPrevented)
   await ui.act(async () => {
     field.value = value
     field.dispatchEvent(new ui.window.Event('change', { bubbles: true }))
@@ -620,15 +709,16 @@ test('bundle settings without a session: localized TTL, persisted choice and one
   assert.ok(!ui.doc.querySelector('.t3mp-settings'))
   await ui.settings()
   const ttl = () => ui.doc.querySelector('[data-t3mp-ttl]')
-  assert.deepEqual([...ttl().options].map(option => option.value), ['1', '5', '15', '30', '60'])
+  assert.equal(ttl().tagName, 'SELECT')
+  assert.equal(ttl().selectedOptions[0].textContent, '5 minutes')
   assert.equal(ttl().value, '5')
-  assert.equal(ttl().getAttribute('aria-label'), 'Cache duration')
-  await changeValue(ui, ttl(), '1')
+  assert.equal(ttl().getAttribute('aria-label'), 'Model list cache duration')
+  await chooseTTL(ui, ttl(), '1')
   ui = await ui.reload()
   await ui.render(0)
   await ui.settings('page', 'zh')
   assert.equal(ttl().value, '1')
-  assert.equal(ttl().getAttribute('aria-label'), '缓存时间')
+  assert.equal(ttl().getAttribute('aria-label'), '模型列表缓存时间')
   assert.equal(ttl().selectedOptions[0].textContent, '1 分钟')
   const button = ui.doc.querySelector('[data-t3mp-refresh]')
   assert.equal(button.textContent, '立即刷新')
@@ -648,13 +738,38 @@ function providerToggle(ui, id) {
   return group?.querySelector('button[aria-expanded]')
 }
 
+test('cache duration stays a native select with a decorative click-through arrow', async t => {
+  const ui = await mount(t, sessions(host(A)))
+  await ui.settings()
+  const select = ui.doc.querySelector('[data-t3mp-ttl]')
+  assert.equal(select.tagName, 'SELECT')
+  const arrow = select.nextElementSibling
+  assert.equal(arrow?.tagName, 'svg')
+  assert.equal(arrow.getAttribute('aria-hidden'), 'true')
+  assert.equal(ui.window.getComputedStyle(arrow).pointerEvents, 'none')
+})
+
+test('settings keep the cache, filter and provider controls the same height', async t => {
+  const ui = await mount(t, sessions(host(A)))
+  await ui.settings()
+  for (const selector of [
+    '[data-t3mp-ttl]', '[data-t3mp-refresh]', '[data-t3mp-saved-only]',
+    '.t3mp-provider-toggle', '[data-t3mp-icon-change]',
+  ]) {
+    assert.equal(ui.window.getComputedStyle(ui.doc.querySelector(selector)).height, '34px', selector)
+  }
+  const search = ui.doc.querySelector('.t3mp-settings input[type=search]')
+  assert.equal(ui.window.getComputedStyle(search.parentElement).height, '34px')
+})
+
 test('provider settings start folded, disambiguate duplicate names and keep icon actions independent', async t => {
   const h = host(PLAIN)
   const ui = await mount(t, sessions(h))
   bitmapBoundary(ui)
   await ui.settings()
   const headings = () => [...ui.doc.querySelectorAll('.t3mp-settings h3')].map(node => node.textContent)
-  assert.deepEqual(headings(), ['Model list', 'Models and providers'])
+  assert.deepEqual(headings(), [])
+  assert.equal(ui.window.getComputedStyle(ui.doc.querySelector('.t3mp-settings')).gap, '24px')
   const toggle = providerToggle(ui, A.provider)
   assert.equal(toggle?.getAttribute('aria-expanded'), 'false')
   assert.match(toggle.textContent, /4/)
@@ -674,7 +789,7 @@ test('provider settings start folded, disambiguate duplicate names and keep icon
   assert.equal(rows[2].textContent, 'Auto model')
   assert.match(rows[2].querySelector('[title*="auto"]').title, /Relay.*auto/)
   await ui.settings('page', 'zh')
-  assert.deepEqual(headings(), ['模型列表', '模型与提供方'])
+  assert.deepEqual(headings(), [])
   await ui.click(toggle)
   assert.ok(!ui.doc.querySelector('[data-t3mp-preference]'))
   assert.deepEqual(h.calls, [])
@@ -745,7 +860,7 @@ test('provider and model search temporarily expands matches, preserving manual f
   await ui.click(rows()[0].querySelector('[data-t3mp-favorite]'))
   await searchFor(ui, 'id-7', search)
   assert.equal(rows().length, 1)
-  await ui.click(ui.doc.querySelector('[data-t3mp-saved-only]'))
+  await ui.click(ui.doc.querySelector('[data-t3mp-saved-only] input[type=checkbox]'))
   await ui.click(rows()[0].querySelector('[data-t3mp-clear]'))
   assert.equal(rows()[0].querySelector('[data-t3mp-favorite]').getAttribute('aria-pressed'), 'true')
   await searchFor(ui, '', search)
@@ -753,7 +868,7 @@ test('provider and model search temporarily expands matches, preserving manual f
   await ui.click(rows()[0].querySelector('[data-t3mp-favorite]'))
   assert.equal(rows().length, 0)
   assert.match(ui.doc.body.textContent, /No favorites/)
-  await ui.click(ui.doc.querySelector('[data-t3mp-saved-only]'))
+  await ui.click(ui.doc.querySelector('[data-t3mp-saved-only] input[type=checkbox]'))
   assert.equal(remote().getAttribute('aria-expanded'), 'false')
   assert.equal(providerToggle(ui, A.provider).getAttribute('aria-expanded'), 'true')
   assert.equal(rows().length, 4)
@@ -822,7 +937,7 @@ test('keyboard navigation reaches virtual boundaries and returns focus after a p
   await ui.click(clear)
   assert.ok(active().hasAttribute('data-t3mp-favorite'))
   await ui.click(active())
-  const saved = ui.doc.querySelector('[data-t3mp-saved-only]')
+  const saved = ui.doc.querySelector('[data-t3mp-saved-only] input[type=checkbox]')
   await ui.click(saved)
   const star = ui.doc.querySelector('[data-t3mp-favorite]')
   star.focus()
@@ -890,7 +1005,7 @@ test('large preference lists stay bounded and can find saved models across the w
   assert.equal(rows().length, 1)
   await ui.click(rows()[0].querySelector('button'))
   await searchFor(ui, '', search)
-  await ui.click(ui.doc.querySelector('[data-t3mp-saved-only]'))
+  await ui.click(ui.doc.querySelector('[data-t3mp-saved-only] input[type=checkbox]'))
   assert.equal(rows().length, 1)
   assert.match(rows()[0].textContent, /Model 499/)
   assert.deepEqual(h.calls, [])
@@ -908,7 +1023,7 @@ test('a full legacy catalog obeys the chosen TTL and refreshes once across setti
   }
   const ui = await mount(t, sessions(h, h), [], undefined, catalog)
   await ui.settings()
-  await changeValue(ui, ui.doc.querySelector('[data-t3mp-ttl]'), '1')
+  await chooseTTL(ui, ui.doc.querySelector('[data-t3mp-ttl]'), '1')
   await ui.open()
   await advance(tick, ui, 59000)
   await ui.click(ui.triggers()[0])
@@ -1060,7 +1175,7 @@ test('bundle controls localize icon validation and storage errors, keeping the p
   const fail = () => { throw new Error('private') }
   t.mock.method(ui.window.Storage.prototype, 'setItem', fail)
   t.mock.method(ui.window.Storage.prototype, 'removeItem', fail)
-  await changeValue(ui, ttl, '30')
+  await chooseTTL(ui, ttl, '30')
   assert.equal(ttl.value, '5')
   await ui.click(clear)
   assert.ok(ui.doc.querySelector('[data-t3mp-clear]'))
@@ -1139,9 +1254,9 @@ test('wake refreshes a cached DSH 0.3 catalog once; retry also invalidates the s
   await ui.open()
   assert.ok(ui.doc.querySelector('[data-t3mp-row]'))
   await ui.act(async () => first.directory.publish({ groups: [], failures: [optionalFailure] }))
-  await ui.click(ui.doc.querySelector('summary'))
   const before = reads
-  await ui.click(ui.doc.querySelector('details .t3mp-retry'))
+  assert.ok(!ui.doc.querySelector('.t3mp-panel details'))
+  await ui.click(ui.doc.querySelector('.t3mp-setup .t3mp-retry'))
   assert.equal(reads, before + 1)
   assert.ok(ui.doc.querySelector('[data-t3mp-row]'))
   assert.deepEqual(first.calls, [])
@@ -1344,7 +1459,9 @@ test('a background catalog refresh keeps existing rows and empty results in plac
   assert.ok(oldRows.length > 0)
   await ui.act(async () => h.directory.publish({ status: 'loading' }))
   assert.equal(ui.doc.querySelector('.t3mp-status')?.textContent ?? null, null, 'no loading block before cached rows')
-  assert.deepEqual([...list.querySelectorAll('[data-t3mp-row]')], oldRows)
+  const refreshedRows = [...list.querySelectorAll('[data-t3mp-row]')]
+  assert.equal(refreshedRows.length, oldRows.length)
+  assert.ok(refreshedRows.every((row, i) => row === oldRows[i]), 'refresh preserves mounted rows')
   await ui.act(async () => h.directory.publish({ status: 'ready' }))
   await searchFor(ui, 'no matching model')
   const empty = list.querySelector('.t3mp-empty')
@@ -1888,6 +2005,155 @@ test('search ranking preserves tiered scores, favorites boost, non-ASCII and hig
   assert.equal(ui.search().value, '', 'query resets after outside click close')
 })
 
+test('picker exposes a sibling favorite, keeps delegated hover and roves the focused action', async t => {
+  const h = host(A)
+  const ui = await mount(t, sessions(h))
+  await ui.open()
+  const rows = [...ui.doc.querySelectorAll('button[data-t3mp-row]')]
+  const stars = [...ui.doc.querySelectorAll('.t3mp-star')]
+  assert.equal(stars[0].tagName, 'BUTTON')
+  assert.equal(stars.length, rows.length)
+  assert.ok(rows[0].nextElementSibling === stars[0])
+  assert.ok(rows[0].closest('[role=menu]'))
+  assert.equal(rows[0].getAttribute('aria-keyshortcuts'), 'Control+1')
+  assert.equal(rows[0].querySelector('kbd')?.textContent, 'Ctrl+1')
+  assert.equal(stars[0].getAttribute('role'), 'menuitemcheckbox')
+  assert.match(stars[0].getAttribute('aria-label'), /Twin model/)
+  assert.equal(stars[0].getAttribute('aria-checked'), 'false')
+  assert.equal(stars[0].tabIndex, 0)
+  assert.equal(stars[1].tabIndex, -1)
+  await ui.act(async () => {
+    rows[1].dispatchEvent(new ui.window.MouseEvent('pointermove', { bubbles: true }))
+    rows[1].dispatchEvent(new ui.window.MouseEvent('pointerout', { bubbles: true, relatedTarget: stars[1] }))
+  })
+  assert.ok(rows[1].classList.contains('t3mp-row-active'))
+  await ui.act(async () => {
+    stars[0].querySelector('svg').dispatchEvent(new ui.window.MouseEvent('pointermove', { bubbles: true }))
+  })
+  assert.ok(rows[0].classList.contains('t3mp-row-active'))
+  stars[0].focus()
+  await ui.press({ key: 'ArrowDown' }, stars[0])
+  assert.ok(ui.doc.activeElement === stars[1])
+  assert.equal(stars[1].tabIndex, 0)
+  await ui.click(stars[1])
+  assert.ok(ui.doc.activeElement === stars[1], 'focus follows the reordered favorite')
+  assert.equal(stars[1].tabIndex, 0)
+  assert.equal(stars[1].getAttribute('aria-checked'), 'true')
+  assert.equal(stars[0].getAttribute('aria-checked'), 'false')
+  assert.deepEqual(h.calls, [])
+  await ui.click(ui.rail('favorites'))
+  const only = ui.doc.querySelector('.t3mp-star')
+  only.focus()
+  await ui.click(only)
+  assert.ok(ui.doc.activeElement === ui.search(), 'removing the last favorite restores search focus')
+  assert.equal(ui.panels(), 1)
+  assert.deepEqual(h.calls, [])
+})
+
+test('mixed search skips disabled providers without switching the focused action', async t => {
+  const h = host({ provider: 'A', model: 'match' })
+  h.directory.publish({ groups: ['A', 'B', 'C'].map(id => ({
+    id, name: id, models: [{ id: 'match', name: `Match ${id}` }],
+  })) })
+  const ui = await mount(t, sessions(h), [], undefined, async () => ({
+    ok: true, value: { routableProviders: ['A', 'C'] },
+  }))
+  await ui.open()
+  await searchFor(ui, 'match')
+  const [a, b, c] = ui.doc.querySelectorAll('button[data-t3mp-row]')
+  assert.ok(!a.disabled && b.disabled && !c.disabled)
+  const arrow = key => ui.press({ key }, ui.doc.activeElement)
+  a.nextElementSibling.focus()
+  assert.ok(!(await ui.press({ key: '2', ctrlKey: true }, ui.doc.activeElement)).defaultPrevented)
+  await arrow('ArrowDown')
+  assert.ok(ui.doc.activeElement === c.nextElementSibling, 'skip B and focus the C star')
+  await arrow('ArrowDown')
+  assert.ok(ui.doc.activeElement === a.nextElementSibling, 'wrap to the A star')
+  await arrow('ArrowUp')
+  await ui.click(ui.doc.activeElement)
+  assert.equal(c.nextElementSibling.getAttribute('aria-checked'), 'true')
+  assert.deepEqual(h.calls, [])
+  c.focus()
+  await arrow('ArrowDown')
+  assert.ok(ui.doc.activeElement === a, 'model focus stays in the model column')
+})
+
+test('an unavailable search has no keyboard activation or roving stop', async t => {
+  const h = host(A)
+  const ui = await mount(t, sessions(h), [], undefined, async () => ({
+    ok: true, value: { routableProviders: [A.provider] },
+  }))
+  await ui.act(async () => h.directory.publish({ groups: [groups[1]] }))
+  await ui.open()
+  await searchFor(ui, 'twin')
+  assert.ok(ui.doc.querySelector('[data-t3mp-row]').disabled)
+  for (const key of ['ArrowDown', 'ArrowUp']) await ui.press({ key }, ui.search())
+  assert.ok(!ui.doc.querySelector('.t3mp-list [tabindex="0"]'))
+  assert.ok(!(await ui.press({ key: '1', ctrlKey: true }, ui.search())).defaultPrevented)
+  await ui.press({ key: 'Enter' }, ui.search())
+  assert.deepEqual(h.calls, [])
+  assert.equal(ui.panels(), 1)
+})
+
+test('pending or selecting seats cannot activate a highlighted model or effort', async t => {
+  const h = host(A)
+  const ui = await mount(t, sessions(h))
+  await ui.open()
+  await searchFor(ui, 'plain')
+  const checkBusy = async patch => {
+    await ui.act(async () => h.directory.publish(patch))
+    assert.ok(ui.doc.querySelector('.t3mp-row-active').disabled)
+    assert.ok(!(await ui.press({ key: '1', ctrlKey: true }, ui.search())).defaultPrevented)
+    await ui.press({ key: 'Enter' }, ui.search())
+    assert.deepEqual(h.calls, [])
+    assert.equal(ui.panels(), 1)
+  }
+  await checkBusy({ pending: true })
+  await ui.act(async () => h.directory.publish({ pending: false }))
+  await searchFor(ui, '')
+  await ui.click(ui.doc.querySelector('.t3mp-effort-row'))
+  await ui.press({ key: 'ArrowUp' }, ui.search())
+  await checkBusy({ status: 'selecting' })
+})
+
+test('provider toolbar and effort navigation keep focus inside the open picker', async t => {
+  const ui = await mount(t, sessions(host(A)))
+  await ui.open()
+  const active = () => ui.doc.activeElement
+  await ui.press({ key: 'ArrowRight' }, ui.search())
+  assert.ok(active() === ui.rail('favorites'))
+  await ui.press({ key: 'ArrowUp' }, active())
+  assert.ok(active() === ui.rail(B.provider))
+  await ui.press({ key: 'ArrowDown' }, active())
+  assert.ok(active() === ui.rail('favorites'))
+  await ui.press({ key: 'ArrowRight' }, active())
+  assert.ok(active() === ui.search())
+  const effort = ui.doc.querySelector('.t3mp-effort-row')
+  effort.focus()
+  await ui.click(effort)
+  assert.ok(active() === ui.search())
+  const choice = ui.doc.querySelector('[role=menu] [role=menuitemradio]')
+  choice.focus()
+  await ui.press({ key: 'Escape' }, choice)
+  assert.ok(active() === ui.search())
+  assert.equal(ui.panels(), 1)
+})
+
+test('composition does not consume picker navigation, selection or chords', async t => {
+  const h = host(A)
+  const ui = await mount(t, sessions(h))
+  await ui.open()
+  await searchFor(ui, 'plain')
+  for (const key of [{ key: 'Enter' }, { key: 'Escape' }, { key: 'ArrowDown' },
+    { ctrlKey: true, key: '1' }, { ctrlKey: true, shiftKey: true, key: 'M' }]) {
+    assert.ok(!(await ui.press({ ...key, isComposing: true }, ui.search())).defaultPrevented)
+    assert.equal(ui.panels(), 1)
+  }
+  assert.deepEqual(h.calls, [])
+  await ui.press({ key: 'Enter' }, ui.search())
+  assert.deepEqual(h.calls, [PLAIN])
+})
+
 test('highlight survives availability transitions and clears on active rail re-click', async t => {
   const { promise, resolve } = Promise.withResolvers()
   const h = host(A)
@@ -1952,6 +2218,40 @@ test('large catalogs virtualize flat and grouped lists across scrolling, resizin
   assert.ok(rendered.length > 0 && rendered.length < 40, `virtualized window size: ${rendered.length}`)
   assert.ok(rendered.includes('M #40'), 'growing past threshold renders rows at current scrollTop')
   assert.equal(offscreenReads, 0, 'off-screen rows need no accessible labels yet')
+  // Non-overlapping jumps need the full buffer ahead, but not another one behind.
+  for (const [top, direction] of [[6000, 1], [2000, -1]]) {
+    await ui.act(async () => {
+      list.scrollTop = top
+      list.dispatchEvent(new ui.window.Event('scroll'))
+    })
+    const indices = [...list.querySelectorAll('button[data-t3mp-row]')].map(row => Number(row.dataset.t3mpIndex))
+    const first = top / 40 - 1 // 6px inset leaves the preceding row partially visible.
+    const last = first + 6
+    for (let i = first; i <= last; i++) assert.ok(indices.includes(i), `visible row ${i}`)
+    const above = first - indices[0]
+    const below = indices.at(-1) - last
+    const [ahead, behind] = direction > 0 ? [below, above] : [above, below]
+    assert.ok(ahead >= 8 && behind >= 3, 'keep forward overscan and room to reverse')
+    assert.ok(behind < ahead, `avoid mounting a second full buffer behind the jump: ${behind}/${ahead}`)
+  }
+  // Restoring a short viewport must fill the bottom without another scroll event.
+  Object.defineProperty(list, 'clientHeight', { configurable: true, value: 119 })
+  for (const top of [6000, 4000]) {
+    await ui.act(async () => {
+      list.scrollTop = top
+      list.dispatchEvent(new ui.window.Event('scroll'))
+    })
+  }
+  await ui.act(async () => {
+    Object.defineProperty(list, 'clientHeight', { configurable: true, value: 304 })
+    ui.window.dispatchEvent(new ui.window.Event('resize'))
+    await new Promise(resolve => ui.window.requestAnimationFrame(resolve))
+  })
+  assert.equal(list.scrollTop, 4000)
+  for (let i = 99; i <= 107; i++) {
+    assert.ok(list.querySelector(`button[data-t3mp-index="${i}"]`), `restored viewport includes row ${i}`)
+  }
+  delete list.clientHeight
   // Shrink while scrolled at bottom: clamps cleanly without blanking.
   await ui.act(async () => {
     list.scrollTop = 9500
@@ -1967,6 +2267,16 @@ test('large catalogs virtualize flat and grouped lists across scrolling, resizin
   })
   rendered = [...list.querySelectorAll('button[data-t3mp-row] .t3mp-row-name')].map(n => n.textContent)
   assert.ok(rendered.length > 0 && rendered.includes('M #79'), 'shrinking at bottom remains populated')
+  // Focus a favorite and wrap into a newly mounted window without selecting.
+  await ui.click(ui.rail('openrouter'))
+  const tabStar = () => list.querySelector('.t3mp-star[tabindex="0"]')
+  tabStar().focus()
+  await ui.press({ key: 'ArrowUp' }, tabStar())
+  assert.equal(tabStar()?.previousElementSibling.dataset.t3mpIndex, '79')
+  assert.ok(ui.doc.activeElement === tabStar())
+  assert.equal(list.querySelectorAll('.t3mp-star[tabindex="0"]').length, 1)
+  assert.ok(list.querySelectorAll('button[data-t3mp-row]').length < 40)
+  assert.deepEqual(h.calls, [])
   // Wrap via ArrowUp from top to last item and activate via Enter.
   await ui.click(ui.rail('openrouter'))
   await ui.press({ key: 'ArrowUp' }, ui.search())
@@ -1982,8 +2292,21 @@ test('large catalogs virtualize flat and grouped lists across scrolling, resizin
   const searchRowCount = searchList.querySelectorAll('button[data-t3mp-row]').length
   assert.ok(searchRowCount > 0 && searchRowCount < 40, `grouped search is virtualized (${searchRowCount})`)
   assert.ok(searchList.querySelectorAll('.t3mp-section-head').length >= 1, 'grouped search renders section headings')
-  await ui.press({ key: 'ArrowUp' }, ui.search())
-  assert.equal(Number(ui.doc.querySelector('.t3mp-row-active')?.dataset.t3mpIndex), 179)
+  const firstStar = searchList.querySelector('.t3mp-star')
+  firstStar.focus()
+  await ui.press({ key: 'ArrowUp' }, firstStar)
+  const lastAvailable = searchList.querySelector('.t3mp-row-active')
+  assert.equal(lastAvailable?.querySelector('.t3mp-row-name').textContent, 'M #79', 'wrap past the unavailable provider')
+  assert.ok(ui.doc.activeElement === lastAvailable.nextElementSibling)
+  // The new provider is absent from the cached availability response.
+  const unavailableStar = searchList.querySelector('.t3mp-star:disabled')
+  assert.ok(unavailableStar.disabled)
+  await ui.click(unavailableStar)
+  assert.equal(unavailableStar.getAttribute('aria-checked'), 'false')
+  await ui.press({ key: 'ArrowDown' }, ui.doc.activeElement)
+  assert.equal(ui.doc.activeElement.previousElementSibling.dataset.t3mpIndex, '0')
+  assert.ok(ui.doc.activeElement.matches('.t3mp-star'))
+  assert.ok(searchList.querySelectorAll('button[data-t3mp-row]').length < 40)
 })
 
 test('this-bound host directory stores work without throwing', async t => {

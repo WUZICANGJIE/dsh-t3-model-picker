@@ -169,7 +169,24 @@ export async function boot({ platform = 'Linux', locale = 'en', directoryFor, st
 
   const definition = loaded.find(entry => entry.id === '@wuzicangjie/dsh-t3-model-picker')
   if (definition === undefined) throw new Error('client.js did not register its module')
-  const loadModule = Object.assign(name => require(name), { asset: reference => reference })
+  // Host-provided atoms: mirror prop/ref boundaries, not DSH styles or menu placement.
+  const icon = ({ className }) => h('svg', { className, 'aria-hidden': true })
+  const primitives = {
+    Button: React.forwardRef(({ variant, size, icon, children, ...props }, ref) =>
+      h('button', { type: 'button', ...props, ref }, icon, children)),
+    Input: React.forwardRef(({ className, icon, ...props }, ref) =>
+      h('span', { className }, icon, h('input', { ...props, ref }))),
+    Checkbox: ({ label, checked, onChange }) => h('label', null,
+      h('input', { type: 'checkbox', checked, onChange: event => onChange(event.target.checked) }), label),
+    MenuSurface: React.forwardRef((props, ref) => h('div', { ...props, ref })),
+    ShortcutKeys: ({ keys }) => h('kbd', null, keys.join('')),
+    Tag: ({ className, children }) => h('span', { className }, children),
+    IconCheckOutlineRegular: icon, IconSearchOutlineRegular: icon, IconChevronDownOutlineRegular: icon,
+    IconChevronLeftOutlineRegular: icon, IconChevronRightOutlineRegular: icon, IconWarningOutlineRegular: icon,
+    IconRefreshOutlineRegular: icon, IconUploadOutlineRegular: icon,
+  }
+  const loadModule = Object.assign(name => name === '@deepseek-ai/dsh-client-ui-primitives'
+    ? primitives : require(name), { asset: reference => reference })
   definition.factory(loadModule).apply(ctx)
 
   const t = (key, params) => String(dictionaries[locale][key] ?? key).replace(

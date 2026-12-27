@@ -13,7 +13,7 @@
  * A switch made here is what those surfaces show next.
  *
  * Shape and behavior follow T3 Code's ProviderModelPicker: a 44px provider
- * rail on the left (Favorites first), a borderless search field at the top of
+ * rail on the left (Favorites first), a search field at the top of
  * the results column, an inline provider icon and a star toggle per row, and
  * Cmd/Ctrl+1..9 jump shortcuts for the first nine rows of
  * the visible list. Four deliberate departures:
@@ -33,6 +33,12 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const ReactDOM = require('react-dom')
+    const {
+      Button, Checkbox, Input, MenuSurface, ShortcutKeys, Tag,
+      IconCheckOutlineRegular, IconChevronDownOutlineRegular, IconChevronLeftOutlineRegular,
+      IconChevronRightOutlineRegular, IconSearchOutlineRegular, IconRefreshOutlineRegular,
+      IconUploadOutlineRegular, IconWarningOutlineRegular,
+    } = require('@deepseek-ai/dsh-client-ui-primitives')
 
     const h = React.createElement
     const {
@@ -120,7 +126,6 @@ window.__ModuleLoader__.load({
       'settings.previous': 'Previous',
       'settings.next': 'Next',
       'settings.noSaved': 'No favorites or saved reasoning efforts.',
-      'settings.models': 'Models and providers',
       'settings.effort': 'Reasoning effort: ',
       'settings.clear': 'Clear',
       'settings.clearFor': 'Clear saved reasoning effort for {name}',
@@ -134,8 +139,7 @@ window.__ModuleLoader__.load({
       'settings.none': 'None',
       'settings.off': 'Off',
       'settings.search': 'Search models or providers…',
-      'settings.catalog': 'Model list',
-      'settings.ttl': 'Cache duration',
+      'settings.ttl': 'Model list cache duration',
       'settings.minute': '1 minute',
       'settings.minutes': '{count} minutes',
       'settings.refresh': 'Refresh now',
@@ -197,7 +201,6 @@ window.__ModuleLoader__.load({
       'settings.previous': '上一页',
       'settings.next': '下一页',
       'settings.noSaved': '暂无收藏或已记住的推理强度。',
-      'settings.models': '模型与提供方',
       'settings.effort': '推理强度：',
       'settings.clear': '清除',
       'settings.clearFor': '清除 {name} 记住的推理强度',
@@ -211,8 +214,7 @@ window.__ModuleLoader__.load({
       'settings.none': '无',
       'settings.off': '关闭',
       'settings.search': '搜索模型或提供方…',
-      'settings.catalog': '模型列表',
-      'settings.ttl': '缓存时间',
+      'settings.ttl': '模型列表缓存时间',
       'settings.minute': '1 分钟',
       'settings.minutes': '{count} 分钟',
       'settings.refresh': '立即刷新',
@@ -419,9 +421,14 @@ window.__ModuleLoader__.load({
     /** The Cmd/Ctrl+Shift+M label for the open/close chord. */
     const TOGGLE_LABEL = IS_COMMAND_PLATFORM ? '⌘⇧M' : 'Ctrl+Shift+M'
 
+    function composing(event) {
+      // Safari can report only the IME process key on the final Enter.
+      return event.isComposing || event.keyCode === 229
+    }
+
     /** The jump index for a keydown event, or null. */
     function jumpIndexFromEvent(event) {
-      if (event.shiftKey || event.altKey) return null
+      if (composing(event) || event.shiftKey || event.altKey) return null
       const primary = IS_COMMAND_PLATFORM ? event.metaKey : event.ctrlKey
       if (!primary) return null
       const key = event.key
@@ -437,7 +444,7 @@ window.__ModuleLoader__.load({
      * binding in the composer working.
      */
     function isToggleChord(event) {
-      if (!event.shiftKey || event.altKey || event.repeat) return false
+      if (composing(event) || !event.shiftKey || event.altKey || event.repeat) return false
       const primary = IS_COMMAND_PLATFORM ? event.metaKey : event.ctrlKey
       if (!primary) return false
       return event.code === 'KeyM' || (typeof event.key === 'string' && event.key.toLowerCase() === 'm')
@@ -823,7 +830,7 @@ window.__ModuleLoader__.load({
         const saved = Number(window.localStorage.getItem(TTL_KEY))
         if (TTL_OPTIONS.includes(saved)) minutes = saved
       } catch (error) { warnFailure('catalog', 'read', 'storage', error) }
-      let settings = { minutes, groups: EMPTY_ARRAY, phase: 'idle' }
+      let settings = { minutes, groups: EMPTY_ARRAY, failures: EMPTY_ARRAY, phase: 'idle' }
       const update = patch => {
         settings = { ...settings, ...patch }
         for (const listener of settingsListeners) listener()
@@ -946,7 +953,10 @@ window.__ModuleLoader__.load({
             return false
           }
           publish(result.routableProviders)
-          if (!routesOnly) update({ groups: result.groups })
+          if (!routesOnly) update({
+            groups: result.groups,
+            failures: Array.isArray(result.failures) ? result.failures : EMPTY_ARRAY,
+          })
           cached = !routesOnly
           expiresFrom = Date.now()
           retryAt = 0
@@ -1050,6 +1060,12 @@ window.__ModuleLoader__.load({
         recover,
         settings: {
           getSnapshot: () => settings,
+          isCurrentProvider(id) {
+            for (const entry of mounted.keys()) {
+              if (entry.store.getSnapshot().current?.provider === id) return true
+            }
+            return false
+          },
           subscribe(listener) {
             settingsListeners.add(listener)
             return () => {
@@ -1087,22 +1103,7 @@ window.__ModuleLoader__.load({
 
     // ------------------------------------------------------------------ icons
 
-    function makeIcon(children, props) {
-      return h('svg', {
-        viewBox: '0 0 24 24',
-        width: 16,
-        height: 16,
-        fill: 'none',
-        stroke: 'currentColor',
-        strokeWidth: 2,
-        strokeLinecap: 'round',
-        strokeLinejoin: 'round',
-        'aria-hidden': true,
-        focusable: false,
-        ...props,
-      }, children)
-    }
-
+    // Neither supported host exports a favorite star.
     function makeStarIcon(filled, className) {
       return h('svg', {
         viewBox: '0 0 24 24',
@@ -1122,23 +1123,16 @@ window.__ModuleLoader__.load({
     }
 
     // Constant icon elements so React short-circuits reconciliation by identity.
-    const SEARCH_ICON_EL = makeIcon(
-      [h('circle', { cx: 11, cy: 11, r: 8, key: 'c' }), h('path', { d: 'm21 21-4.3-4.3', key: 'p' })],
-      { className: 't3mp-search-icon' },
-    )
-    const CHANGE_ICON_EL = makeIcon([
-      h('rect', { key: 'frame', x: 3, y: 3, width: 18, height: 18, rx: 3 }),
-      h('circle', { key: 'sun', cx: 9, cy: 9, r: 1.5 }),
-      h('path', { key: 'hill', d: 'm21 15-5-5L5 21' }),
-    ])
-    const RESET_ICON_EL = makeIcon(h('path', { d: 'M3 4v6h6 M3.5 10a9 9 0 1 1 2 8' }))
-    const CHEVRON_DOWN_PATH = h('path', { d: 'm6 9 6 6 6-6' })
-    const CHEVRON_RIGHT_PATH = h('path', { d: 'm9 18 6-6-6-6' })
-    const CHEVRON_CLOSED_EL = makeIcon(CHEVRON_DOWN_PATH, { className: 't3mp-chevron' })
-    const CHEVRON_OPEN_EL = makeIcon(CHEVRON_DOWN_PATH, { className: 't3mp-chevron t3mp-chevron-open' })
-    const EFFORT_CHEVRON_EL = makeIcon(CHEVRON_RIGHT_PATH, { className: 't3mp-effort-chevron' })
-    const BACK_CHEVRON_EL = makeIcon(CHEVRON_RIGHT_PATH, { className: 't3mp-back-icon' })
-    const ROW_CHECK_EL = makeIcon(h('path', { d: 'M20 6 9 17l-5-5' }), { className: 't3mp-check' })
+    const SEARCH_ICON_EL = h(IconSearchOutlineRegular, { size: 16 })
+    const CHANGE_ICON_EL = h(IconUploadOutlineRegular, { size: 16 })
+    const REFRESH_ICON_EL = h(IconRefreshOutlineRegular, { size: 16 })
+    const CHEVRON_CLOSED_EL = h(IconChevronDownOutlineRegular, { className: 't3mp-chevron' })
+    const CHEVRON_OPEN_EL = h(IconChevronDownOutlineRegular, { className: 't3mp-chevron t3mp-chevron-open' })
+    const EFFORT_CHEVRON_EL = h(IconChevronRightOutlineRegular, { className: 't3mp-effort-chevron' })
+    const BACK_CHEVRON_EL = h(IconChevronLeftOutlineRegular)
+    const ROW_CHECK_EL = h(IconCheckOutlineRegular, { className: 't3mp-check' })
+    const JUMP_SHORTCUTS = JUMP_LABELS.map((_, index) => `${IS_COMMAND_PLATFORM ? 'Meta' : 'Control'}+${index + 1}`)
+    const JUMP_HINTS = JUMP_LABELS.map(label => h(ShortcutKeys, { keys: [label] }))
     const ROW_STAR_ON_EL = makeStarIcon(true, 't3mp-star-icon')
     const ROW_STAR_OFF_EL = makeStarIcon(false, 't3mp-star-icon')
     const RAIL_STAR_EL = makeStarIcon(true, 't3mp-rail-icon')
@@ -1317,8 +1311,8 @@ window.__ModuleLoader__.load({
       }
       return h('div', { 'data-t3mp-provider': provider.id },
         h('div', { className: 't3mp-setting-row' },
-          h('button', {
-            type: 'button', className: 't3mp-provider-toggle', 'aria-expanded': expanded,
+          h(Button, {
+            size: 'sm', className: 't3mp-provider-toggle', 'aria-expanded': expanded,
             title: name, 'aria-label': `${name} · ${countLabel}`, disabled: !count, onClick: onToggle,
           },
             expanded ? CHEVRON_CLOSED_EL : EFFORT_CHEVRON_EL,
@@ -1329,8 +1323,8 @@ window.__ModuleLoader__.load({
             h('span', { className: 't3mp-grow' }, provider.duplicate ? name : provider.name),
             h('span', { className: 't3mp-count', title: countLabel }, count),
           ),
-          h('button', {
-            ref: changeRef, type: 'button', 'data-t3mp-icon-change': '',
+          h(Button, {
+            ref: changeRef, size: 'sm', variant: 'outline', 'data-t3mp-icon-change': '',
             'aria-label': t('icon.changeFor', { name }), title: t('icon.hint'),
             onClick: () => {
               focusChange()
@@ -1342,8 +1336,8 @@ window.__ModuleLoader__.load({
             // React's bubbling onCancel is not delegated for file inputs.
             'aria-label': t('icon.changeFor', { name }), onChange: onFile, onCancelCapture: focusChange,
           }),
-          custom ? h('button', {
-            type: 'button', 'data-t3mp-icon-reset': '',
+          custom ? h(Button, {
+            size: 'sm', variant: 'outline', 'data-t3mp-icon-reset': '',
             'aria-label': t('icon.resetFor', { name }), title: t('icon.reset'),
             onClick: () => {
               revision.current++
@@ -1351,7 +1345,7 @@ window.__ModuleLoader__.load({
               try { store.set(provider.id, null); setNotice({ key: 'icon.restored' }) }
               catch (error) { showError(error) }
             },
-          }, RESET_ICON_EL, h('span', null, t('icon.reset'))) : null,
+          }, REFRESH_ICON_EL, h('span', null, t('icon.reset'))) : null,
         ),
         notice ? h('div', {
           'data-t3mp-icon-status': '', role: notice.error ? 'alert' : 'status',
@@ -1444,8 +1438,8 @@ window.__ModuleLoader__.load({
           key: id, className: 't3mp-setting-row', 'data-t3mp-preference': id, style: { height: PREFERENCE_HEIGHT },
           role: 'listitem', 'aria-setsize': count, 'aria-posinset': start + index + 1,
         },
-          h('button', {
-            type: 'button', 'data-t3mp-favorite': '', 'aria-pressed': favorite,
+          h(Button, {
+            size: 'sm', 'data-t3mp-favorite': '', 'aria-pressed': favorite,
             'aria-label': `${action} · ${route}`, title: action,
             onClick: event => onEdit(event.currentTarget, favorites.toggle(provider, model)),
           }, favorite ? ROW_STAR_ON_EL : ROW_STAR_OFF_EL),
@@ -1453,8 +1447,8 @@ window.__ModuleLoader__.load({
             names.get(name) > 1 && name !== model ? `${name} (${model})` : name),
           level ? h('span', { className: 't3mp-saved-level', title: t('settings.effort') + label },
             h('span', null, t('settings.effort')), label) : null,
-          level ? h('button', {
-            type: 'button', 'data-t3mp-clear': '', 'aria-label': t('settings.clearFor', { name: route }),
+          level ? h(Button, {
+            size: 'sm', 'data-t3mp-clear': '', 'aria-label': t('settings.clearFor', { name: route }),
             onClick: event => onEdit(event.currentTarget, rememberEffort({ provider, model })),
           }, t('settings.clear')) : null,
         )
@@ -1503,8 +1497,7 @@ window.__ModuleLoader__.load({
       }))
     }
 
-    function ModelPreferences({ t, groups, favorites, loading, providerIcons, providerBrands }) {
-      const saved = useSnapshot(favorites)
+    function ModelPreferences({ t, groups, favorites, saved, loading, providerIcons, providerBrands }) {
       const icons = useSnapshot(providerIcons)
       const brands = useSnapshot(providerBrands)
       const [query, setQuery] = useState('')
@@ -1533,7 +1526,8 @@ window.__ModuleLoader__.load({
         const row = editedRow.current
         editedRow.current = null
         if (!row || document.activeElement !== document.body) return
-        const target = row.isConnected ? row.querySelector('[data-t3mp-favorite]') : savedOnlyRef.current
+        const target = row.isConnected ? row.querySelector('[data-t3mp-favorite]')
+          : savedOnlyRef.current?.querySelector('input[type=checkbox]')
         target?.focus()
       }, [saved, efforts])
       const providers = useMemo(() => preferenceGroups(groups, saved, efforts, icons), [groups, saved, efforts, icons])
@@ -1570,34 +1564,35 @@ window.__ModuleLoader__.load({
       const visible = filtered.slice(offset, offset + PROVIDERS_PER_PAGE)
       const emptyKey = needle ? 'empty.models' : savedOnly ? 'settings.noSaved' : loading ? 'status.loading' : 'empty.setup'
       return h('section', null,
-        h('h3', null, t('settings.models')),
         h('div', { className: 't3mp-setting-row' },
-          h('input', {
-            className: 't3mp-grow', type: 'search', value: query,
+          h(Input, {
+            className: 't3mp-grow t3mp-filter', icon: SEARCH_ICON_EL, type: 'search', value: query,
             placeholder: t('settings.search'), 'aria-label': t('settings.search'),
             onChange: event => { setQuery(event.target.value); resetMatches() },
             onKeyDown: event => {
-              if (event.key !== 'Escape' || !query || event.nativeEvent.isComposing) return
+              if (event.key !== 'Escape' || !query || composing(event.nativeEvent)) return
               event.preventDefault()
               event.stopPropagation()
               setQuery('')
               resetMatches()
             },
           }),
-          h('label', null, h('input', {
-            ref: savedOnlyRef, type: 'checkbox', 'data-t3mp-saved-only': '', checked: savedOnly,
-            onChange: event => { setSavedOnly(event.target.checked); resetMatches() },
-          }), t('settings.saved')),
+          h('span', { ref: savedOnlyRef, 'data-t3mp-saved-only': '' },
+            h(Checkbox, {
+              label: t('settings.saved'), checked: savedOnly,
+              onChange: checked => { setSavedOnly(checked); resetMatches() },
+            }),
+          ),
         ),
         error || !efforts ? h('div', { role: 'alert' }, t(error ? 'settings.storage' : 'settings.read')) : null,
         pages > 1 ? h('div', { className: 't3mp-setting-row t3mp-pages' },
-          h('button', {
-            type: 'button', 'data-t3mp-prev': '', disabled: current === 0, onClick: () => goTo(current - 1),
-          }, t('settings.previous')),
+          h(Button, {
+            size: 'sm', 'data-t3mp-prev': '', disabled: current === 0, onClick: () => goTo(current - 1),
+          }, BACK_CHEVRON_EL, t('settings.previous')),
           h('span', { 'aria-live': 'polite' }, `${current + 1} / ${pages}`),
-          h('button', {
-            type: 'button', 'data-t3mp-next': '', disabled: current === pages - 1, onClick: () => goTo(current + 1),
-          }, t('settings.next')),
+          h(Button, {
+            size: 'sm', 'data-t3mp-next': '', disabled: current === pages - 1, onClick: () => goTo(current + 1),
+          }, t('settings.next'), EFFORT_CHEVRON_EL),
         ) : null,
         visible.length ? visible.map(provider => {
           const open = provider.rows.length > 0 && (filtering ? !foldedMatches.has(provider.id) : expanded.has(provider.id))
@@ -1612,35 +1607,57 @@ window.__ModuleLoader__.load({
       )
     }
 
+    // The host gives no failure code. Keep providers in use visible in the picker;
+    // optional disconnected providers belong in the cache diagnostics instead.
+    function relatedProvider(id, routes, catalog, saved) {
+      return routes?.has(id) || catalog.providerMetaById.has(id) || saved.list.some(item => item.provider === id)
+    }
+
     function Preferences({ t, routable, providerIcons, providerBrands, favorites }) {
-      const { minutes, phase, groups } = useSnapshot(routable.settings)
+      const { minutes, phase, groups, failures } = useSnapshot(routable.settings)
+      const saved = useSnapshot(favorites)
+      const other = failures.filter(({ id }) => !routable.settings.isCurrentProvider(id)
+        && !relatedProvider(id, routable.getSnapshot(), getCatalogIndex(groups), saved))
       const [storageError, setStorageError] = useState(false)
       const [manual, setManual] = useState(false)
       useEffect(() => { void routable.load() }, [routable])
       const loading = phase === 'loading'
+      const refresh = () => {
+        setManual(true)
+        setStorageError(false)
+        void routable.load(undefined, true)
+      }
       const problem = storageError ? 'storage' : phase === 'failed' || phase === 'busy' ? phase : null
       return h('div', { className: 't3mp-settings' },
         h('section', null,
-          h('h3', null, t('settings.catalog')),
           h('div', { className: 't3mp-setting-row' },
             h('span', { className: 't3mp-grow' }, t('settings.ttl')),
-            h('select', {
-              'data-t3mp-ttl': '', 'aria-label': t('settings.ttl'), value: minutes,
-              onChange: event => {
-                setManual(false)
-                setStorageError(!routable.settings.setMinutes(Number(event.target.value)))
-              },
-            }, TTL_OPTIONS.map(count => h('option', { key: count, value: count },
-              t(count === 1 ? 'settings.minute' : 'settings.minutes', { count })))),
-            h('button', {
-              type: 'button', 'data-t3mp-refresh': '', disabled: loading,
-              onClick: () => { setManual(true); setStorageError(false); void routable.load(undefined, true) },
+            // Menu commits its auto-focused first item on Tab, even without a choice.
+            h('span', { className: 't3mp-ttl-field' },
+              h('select', {
+                'data-t3mp-ttl': '', 'aria-label': t('settings.ttl'), value: minutes,
+                onChange: event => {
+                  setManual(false)
+                  setStorageError(!routable.settings.setMinutes(Number(event.target.value)))
+                },
+              }, TTL_OPTIONS.map(count => h('option', { key: count, value: count },
+                t(count === 1 ? 'settings.minute' : 'settings.minutes', { count })))),
+              h(IconChevronDownOutlineRegular, { size: 16, className: 't3mp-ttl-arrow' }),
+            ),
+            h(Button, {
+              size: 'sm', variant: 'outline', icon: REFRESH_ICON_EL, 'data-t3mp-refresh': '', disabled: loading,
+              onClick: refresh,
             }, t(loading ? 'settings.refreshing' : 'settings.refresh')),
           ),
           problem ? h('div', { role: 'alert' }, t(`settings.${problem}`))
             : manual && phase === 'ready' ? h('div', { role: 'status' }, t('settings.updated')) : null,
+          other.length ? h('details', { className: 't3mp-details' },
+            h('summary', null, t('status.details')),
+            other.map(failure => h('div', { key: failure.id }, t('warning.groupLoad', failure))),
+            h(Button, { size: 'sm', className: 't3mp-retry', disabled: loading, onClick: refresh }, t('action.retry')),
+          ) : null,
         ),
-        h(ModelPreferences, { groups, t, loading, favorites, providerIcons, providerBrands }),
+        h(ModelPreferences, { groups, t, loading, favorites, saved, providerIcons, providerBrands }),
       )
     }
 
@@ -1793,8 +1810,22 @@ window.__ModuleLoader__.load({
     const FAVORITES_PANE = Symbol('favorites')
     const EFFORT_PANE = Symbol('effort')
 
+    // Both buttons share one logical row. Effort choices have no sibling action.
+    function rowButton(target) {
+      const button = target.closest('button')
+      if (!button) return null
+      if (button.classList.contains('t3mp-star')) return button.previousElementSibling
+      return button.hasAttribute('data-t3mp-row') ? button : null
+    }
+
+    function setRowTabIndex(row, index) {
+      if (!row) return
+      row.tabIndex = index
+      if (row.nextElementSibling?.classList.contains('t3mp-star')) row.nextElementSibling.tabIndex = index
+    }
+
     const ModelRow = memo(function ModelRow({
-      row, index, isFavorite, isSelected, unavailable, jumpLabelText, disabled,
+      row, index, isFavorite, isSelected, unavailable, disabled,
       image, builtin, accentStyle, initials, unavailableText, favLabel, shortcutTitle,
     }) {
       const name = row.model.name
@@ -1802,18 +1833,17 @@ window.__ModuleLoader__.load({
       const ariaLabel = unavailable
         ? (ariaBase ? `${ariaBase} · ${unavailableText}` : unavailableText)
         : ariaBase
-      return h('button', {
-        type: 'button',
-        role: 'menuitemradio',
-        'aria-label': ariaLabel,
-        'aria-checked': isSelected,
-        'aria-disabled': disabled || undefined,
-        'data-t3mp-row': '',
-        'data-t3mp-index': index,
-        className: disabled ? 't3mp-row t3mp-row-disabled' : 't3mp-row',
-        disabled,
-      },
-        h('span', { className: 't3mp-row-main' },
+      return h('div', { className: 't3mp-model-row', role: 'none' },
+        h(Button, {
+          size: 'sm', role: 'menuitemradio', tabIndex: -1,
+          'aria-label': ariaLabel, 'aria-keyshortcuts': JUMP_SHORTCUTS[index],
+          'aria-checked': isSelected,
+          'aria-disabled': disabled || undefined,
+          'data-t3mp-row': '',
+          'data-t3mp-index': index,
+          className: disabled ? 't3mp-row t3mp-row-disabled' : 't3mp-row',
+          disabled,
+        },
           h('span', { className: 't3mp-row-title' },
             h(ProviderGlyph, {
               providerId: row.provider,
@@ -1825,52 +1855,42 @@ window.__ModuleLoader__.load({
               initials,
             }),
             h('span', { className: 't3mp-row-name' }, name),
-            unavailable ? h('span', { className: 't3mp-badge' }, unavailableText) : null,
+            unavailable ? h(Tag, { className: 't3mp-badge', tone: 'warning' }, unavailableText) : null,
           ),
-        ),
-        h('span', { className: 't3mp-row-end' },
           isSelected ? ROW_CHECK_EL : null,
-          jumpLabelText !== undefined
-            ? h('kbd', { className: 't3mp-kbd', title: shortcutTitle }, jumpLabelText)
-            : null,
-          h('span', {
-            role: 'button',
-            tabIndex: -1,
-            className: isFavorite ? 't3mp-star t3mp-star-on' : 't3mp-star',
-            'aria-label': favLabel,
-            'aria-pressed': isFavorite,
-            title: favLabel,
-          }, isFavorite ? ROW_STAR_ON_EL : ROW_STAR_OFF_EL),
+          shortcutTitle ? h('span', { title: shortcutTitle }, JUMP_HINTS[index]) : null,
         ),
+        h(Button, {
+          size: 'sm', role: 'menuitemcheckbox', tabIndex: -1, disabled,
+          className: isFavorite ? 't3mp-star t3mp-star-on' : 't3mp-star',
+          'aria-label': `${favLabel} · ${ariaBase} · ${row.provider} / ${row.model.id}`,
+          'aria-checked': isFavorite,
+          title: favLabel,
+        }, isFavorite ? ROW_STAR_ON_EL : ROW_STAR_OFF_EL),
       )
     })
 
-    const EffortRow = memo(function EffortRow({ choice, index, isSelected, jumpLabelText, disabled }) {
-      return h('button', {
-        type: 'button',
-        role: 'menuitemradio',
-        'aria-checked': isSelected,
+    const EffortRow = memo(function EffortRow({ choice, index, isSelected, disabled }) {
+      return h(Button, {
+        size: 'sm', role: 'menuitemradio', tabIndex: -1,
+        'aria-checked': isSelected, 'aria-keyshortcuts': JUMP_SHORTCUTS[index],
         'data-t3mp-row': '',
         'data-t3mp-index': index,
         className: 't3mp-row',
         disabled,
       },
-        h('span', { className: 't3mp-row-main' },
-          h('span', { className: 't3mp-row-title' },
-            h('span', { className: 't3mp-row-name' }, choice.label),
-          ),
+        h('span', { className: 't3mp-row-title' },
+          h('span', { className: 't3mp-row-name' }, choice.label),
         ),
-        h('span', { className: 't3mp-row-end' },
-          isSelected ? ROW_CHECK_EL : null,
-          jumpLabelText !== undefined ? h('kbd', { className: 't3mp-kbd' }, jumpLabelText) : null,
-        ),
+        isSelected ? ROW_CHECK_EL : null,
+        JUMP_HINTS[index],
       )
     })
 
     const SectionHead = memo(function SectionHead({
       sectionId, name, unavailable, image, builtin, accentStyle, initials, unavailableText,
     }) {
-      return h('div', { className: 't3mp-section-head' },
+      return h('div', { className: 't3mp-section-head', 'aria-hidden': true },
         h(ProviderGlyph, {
           providerId: sectionId,
           name,
@@ -1881,7 +1901,7 @@ window.__ModuleLoader__.load({
           initials,
         }),
         h('span', { className: 't3mp-section-name' }, name),
-        unavailable ? h('span', { className: 't3mp-badge' }, unavailableText) : null,
+        unavailable ? h(Tag, { className: 't3mp-badge', tone: 'warning' }, unavailableText) : null,
       )
     })
 
@@ -1920,6 +1940,9 @@ window.__ModuleLoader__.load({
       const rowNodesRef = useRef(new Map())
       const activeRowRef = useRef(null)
       const highlightedNodeRef = useRef(null)
+      const editedStarRef = useRef(null)
+      const tabRowRef = useRef(null)
+      const pendingFocusRef = useRef(null)
       const rowMeasuredRef = useRef(false)
       const headMeasuredRef = useRef(false)
       const virtualRangeRef = useRef(virtualRange)
@@ -2129,6 +2152,12 @@ window.__ModuleLoader__.load({
         }
         let start = next.start
         let end = next.end
+        // A disjoint scroll jump remounts every row. Keep full overscan ahead
+        // and the usual safety margin behind; leave keyboard and resize sync alone.
+        if (!forceSync) {
+          if (start >= cur.end) start = next.visStart - VIRTUAL_MARGIN
+          else if (end <= cur.start) end = next.visEnd + VIRTUAL_MARGIN
+        }
         if (forceIncludeFlatIndex >= 0) {
           if (forceIncludeFlatIndex < start) start = Math.max(0, forceIncludeFlatIndex - VIRTUAL_MARGIN)
           if (forceIncludeFlatIndex >= end) end = Math.min(virtualLayout.count, forceIncludeFlatIndex + VIRTUAL_MARGIN + 1)
@@ -2150,6 +2179,19 @@ window.__ModuleLoader__.load({
       const applyHighlightDom = useCallback(() => {
         const index = effectiveHighlight()
         const nextNode = index === null ? null : (rowNodesRef.current.get(index) ?? null)
+        // Keep a single pair in the Tab order, including after virtual window changes.
+        let tabRow = nextNode
+        if (!tabRow || tabRow.disabled) {
+          tabRow = null
+          for (const row of rowNodesRef.current.values()) {
+            if (!row.disabled) { tabRow = row; break }
+          }
+        }
+        if (tabRowRef.current !== tabRow) {
+          setRowTabIndex(tabRowRef.current, -1)
+          setRowTabIndex(tabRow, 0)
+          tabRowRef.current = tabRow
+        }
         const prevNode = highlightedNodeRef.current
         if (prevNode !== nextNode) {
           if (prevNode !== null) prevNode.classList.remove('t3mp-row-active')
@@ -2157,6 +2199,14 @@ window.__ModuleLoader__.load({
           highlightedNodeRef.current = nextNode
         } else if (nextNode !== null && !nextNode.classList.contains('t3mp-row-active')) {
           nextNode.classList.add('t3mp-row-active')
+        }
+        // A virtual jump can only transfer focus once its target has mounted.
+        if (pendingFocusRef.current && nextNode) {
+          const action = pendingFocusRef.current
+          pendingFocusRef.current = null
+          const target = action === 'star' ? nextNode.nextElementSibling : nextNode
+          if (!target || target.disabled) searchRef.current?.focus({ preventScroll: true })
+          else target.focus({ preventScroll: true })
         }
       }, [effectiveHighlight])
 
@@ -2178,22 +2228,27 @@ window.__ModuleLoader__.load({
         }
       }, [applyHighlightDom, metrics.rowHeight])
 
-      const activateIndex = useCallback((index) => {
-        if (index === null || index < 0 || index >= visibleCount) return
-        if (effortPane) {
-          const choice = effortChoices[index]
-          if (choice !== undefined) chooseEffort(choice.effort)
-        } else {
-          const row = listed.rows[index]
-          if (row !== undefined) chooseModel(row)
-        }
-      }, [chooseEffort, chooseModel, effortChoices, effortPane, listed.rows, visibleCount])
+      // Virtual targets may not have buttons yet. Use the same eligibility as rendering.
+      function modelDisabled(provider, unavailable = routableKnown && !routableSet.has(provider)) {
+        return busy || (unavailable && current?.provider !== provider)
+      }
+
+      function canActivate(index) {
+        if (!Number.isInteger(index) || index < 0 || index >= visibleCount) return false
+        return effortPane ? !busy : !modelDisabled(listed.rows[index].provider)
+      }
+
+      function activateIndex(index, shortcut) {
+        if (!canActivate(index)) return
+        shortcut?.preventDefault()
+        shortcut?.stopPropagation()
+        if (effortPane) chooseEffort(effortChoices[index].effort)
+        else chooseModel(listed.rows[index])
+      }
 
       // Keep latest values in a ref so window listeners never churn while typing.
       const latestRef = useRef(null)
-      latestRef.current = {
-        activateIndex, busy, current, effortPane, listed, effortChoices, routableKnown, routableSet,
-      }
+      latestRef.current = { activateIndex, listed, syncVirtualRange }
 
       // Position panel directly via DOM styles (no React state double-render!)
       // and focus search input immediately once visible.
@@ -2236,6 +2291,9 @@ window.__ModuleLoader__.load({
         const onResize = () => {
           rowMeasuredRef.current = false
           headMeasuredRef.current = false
+          // A taller viewport can expose unmounted rows without firing a scroll event.
+          const list = listRef.current
+          if (list) latestRef.current.syncVirtualRange(list.scrollTop, list.clientHeight || DEFAULT_VIEWPORT_HEIGHT)
           schedulePlace()
         }
 
@@ -2291,9 +2349,10 @@ window.__ModuleLoader__.load({
               const children = container.children
               for (let i = 0; i < children.length; i += 1) {
                 const el = children[i]
-                if (el.tagName === 'BUTTON') {
-                  if (firstRow === null) firstRow = el
-                  map.set(Number(el.dataset.t3mpIndex), el)
+                if (el.className === 't3mp-model-row') {
+                  const button = el.firstElementChild
+                  if (firstRow === null) firstRow = button
+                  map.set(Number(button.dataset.t3mpIndex), button)
                 } else if (firstHead === null && el.className === 't3mp-section-head') {
                   firstHead = el
                 }
@@ -2337,6 +2396,18 @@ window.__ModuleLoader__.load({
       // Re-apply `.t3mp-row-active` after any commit that can change row
       // presence or rewrite a row's `className` (e.g. `disabled` flip).
       useLayoutEffect(() => {
+        const star = editedStarRef.current
+        if (star) {
+          editedStarRef.current = null
+          if (star.isConnected) {
+            activeRowRef.current = { index: Number(rowButton(star).dataset.t3mpIndex), source: 'keyboard' }
+            star.focus({ preventScroll: true })
+            star.scrollIntoView({ block: 'nearest' })
+          } else {
+            activeRowRef.current = null
+            searchRef.current?.focus({ preventScroll: true })
+          }
+        }
         applyHighlightDom()
       }, [
         applyHighlightDom, busy, current, effortChoices, effortPane, listed,
@@ -2357,31 +2428,31 @@ window.__ModuleLoader__.load({
       // editor or a row holds focus. Registered once per panel open.
       useEffect(() => {
         const onKeyDown = (event) => {
-          const cur = latestRef.current
-          if (cur.busy) return
           const index = jumpIndexFromEvent(event)
-          if (index === null) return
-          if (cur.effortPane) {
-            if (index >= cur.effortChoices.length) return
-          } else {
-            const row = cur.listed.rows[index]
-            if (row === undefined) return
-            const unavailable = cur.routableKnown && !cur.routableSet.has(row.provider)
-            if (unavailable && row.provider !== cur.current?.provider) return
-          }
-          event.preventDefault()
-          event.stopPropagation()
-          cur.activateIndex(index)
+          if (index !== null) latestRef.current.activateIndex(index, event)
         }
         window.addEventListener('keydown', onKeyDown, true)
         return () => { window.removeEventListener('keydown', onKeyDown, true) }
       }, [])
 
+      function nextEnabled(prev, delta) {
+        let index = prev ?? (delta > 0 ? -1 : 0)
+        for (let i = 0; i < visibleCount; i += 1) {
+          index = (index + delta + visibleCount) % visibleCount
+          if (canActivate(index)) return index
+        }
+        return null
+      }
+
       const moveHighlight = (delta) => {
-        if (visibleCount === 0) return
-        const prev = effectiveHighlight()
-        const next = prev === null ? (delta > 0 ? 0 : visibleCount - 1) : (prev + delta + visibleCount) % visibleCount
+        if (busy || visibleCount === 0) return
+        const focused = document.activeElement
+        const row = listRef.current.contains(focused) ? rowButton(focused) : null
+        const prev = row ? Number(row.dataset.t3mpIndex) : effectiveHighlight()
+        const next = nextEnabled(prev, delta)
+        if (next === null) return
         activeRowRef.current = { index: next, source: 'keyboard' }
+        if (row) pendingFocusRef.current = row === focused ? 'choice' : 'star'
         const nextNode = rowNodesRef.current.get(next)
         if (nextNode !== undefined) {
           applyHighlightDom()
@@ -2409,7 +2480,7 @@ window.__ModuleLoader__.load({
         if (event.pointerType === 'touch') return
         const target = event.target
         if (!(target instanceof Element)) return
-        const rowEl = target.closest('button[data-t3mp-row]')
+        const rowEl = rowButton(target)
         if (rowEl === null || rowEl.disabled) return
         const index = Number(rowEl.dataset.t3mpIndex)
         const cur = activeRowRef.current
@@ -2421,9 +2492,9 @@ window.__ModuleLoader__.load({
       const onListPointerOut = useCallback((event) => {
         const target = event.target
         if (!(target instanceof Element)) return
-        const rowEl = target.closest('button[data-t3mp-row]')
+        const rowEl = rowButton(target)
         if (rowEl === null) return
-        if (event.relatedTarget instanceof Node && rowEl.contains(event.relatedTarget)) return
+        if (event.relatedTarget instanceof Element && rowButton(event.relatedTarget) === rowEl) return
         const index = Number(rowEl.dataset.t3mpIndex)
         const cur = activeRowRef.current
         if (cur !== null && cur.source === 'pointer' && cur.index === index) {
@@ -2446,19 +2517,19 @@ window.__ModuleLoader__.load({
       const onListClick = useCallback((event) => {
         const target = event.target
         if (!(target instanceof Element)) return
-        const starEl = target.closest('.t3mp-star')
-        if (starEl !== null) {
-          const rowEl = starEl.closest('button[data-t3mp-row]')
-          if (rowEl === null) return
-          event.stopPropagation()
-          const index = Number(rowEl.dataset.t3mpIndex)
-          const row = latestRef.current.listed.rows[index]
-          if (row !== undefined) favorites.toggle(row.provider, row.model.id)
-          return
-        }
-        const rowEl = target.closest('button[data-t3mp-row]')
+        const rowEl = rowButton(target)
         if (rowEl === null || rowEl.disabled) return
         const index = Number(rowEl.dataset.t3mpIndex)
+        const star = target.closest('.t3mp-star')
+        if (star) {
+          event.stopPropagation()
+          const row = latestRef.current.listed.rows[index]
+          if (!row) return
+          // Filtering or sorting can move this pair outside the mounted window.
+          if (document.activeElement === star) editedStarRef.current = star
+          favorites.toggle(row.provider, row.model.id)
+          return
+        }
         latestRef.current.activateIndex(index)
       }, [favorites])
 
@@ -2468,11 +2539,11 @@ window.__ModuleLoader__.load({
       }, [syncVirtualRange, virtualLayout])
 
       const onPanelKeyDown = (event) => {
+        if (composing(event.nativeEvent)) return
         if (event.key === 'Escape') {
           event.preventDefault()
           if (effortPane) {
-            resetListScroll()
-            setPane(FAVORITES_PANE)
+            backToModels()
             return
           }
           close(true)
@@ -2502,7 +2573,14 @@ window.__ModuleLoader__.load({
       }, [resetListScroll])
 
       const onRailKeyDown = useCallback((event) => {
-        if (event.key === 'ArrowRight') {
+        if (composing(event.nativeEvent)) return
+        if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+          event.preventDefault()
+          const buttons = event.currentTarget.querySelectorAll('button[data-t3mp-rail]')
+          const index = Array.from(buttons).indexOf(event.target)
+          const delta = event.key === 'ArrowDown' ? 1 : -1
+          buttons[(index + delta + buttons.length) % buttons.length]?.focus()
+        } else if (event.key === 'ArrowRight') {
           event.preventDefault()
           searchRef.current?.focus({ preventScroll: true })
         }
@@ -2510,6 +2588,7 @@ window.__ModuleLoader__.load({
 
       const emptyQuery = query.length === 0
       const onSearchKeyDown = useCallback((event) => {
+        if (composing(event.nativeEvent)) return
         if (event.key === 'ArrowRight' && emptyQuery) {
           event.preventDefault()
           railRef.current?.querySelector('button')?.focus()
@@ -2532,10 +2611,12 @@ window.__ModuleLoader__.load({
       const openEffortPane = useCallback(() => {
         resetListScroll()
         setPane(EFFORT_PANE)
+        searchRef.current?.focus({ preventScroll: true })
       }, [resetListScroll])
       const backToModels = useCallback(() => {
         resetListScroll()
         setPane(FAVORITES_PANE)
+        searchRef.current?.focus({ preventScroll: true })
       }, [resetListScroll])
 
       const unavailableText = t('badge.unavailable')
@@ -2552,7 +2633,7 @@ window.__ModuleLoader__.load({
           && current.provider === row.provider
           && current.model === row.model.id
         const unavailable = routableKnown && !routableSet.has(row.provider)
-        const disabled = busy || (unavailable && current?.provider !== row.provider)
+        const disabled = modelDisabled(row.provider, unavailable)
         const meta = catalogIndex.providerMetaById.get(row.provider)
         return h(ModelRow, {
           key: row.key,
@@ -2561,7 +2642,6 @@ window.__ModuleLoader__.load({
           isFavorite,
           isSelected,
           unavailable,
-          jumpLabelText: index < JUMP_COUNT ? JUMP_LABELS[index] : undefined,
           disabled,
           image: iconMap.get(row.provider),
           builtin: providerBuiltins.get(row.provider),
@@ -2580,7 +2660,6 @@ window.__ModuleLoader__.load({
           choice,
           index,
           isSelected: current?.reasoningEffort === choice.effort,
-          jumpLabelText: index < JUMP_COUNT ? JUMP_LABELS[index] : undefined,
           disabled: busy,
         }))
       } else if (virtualLayout !== null) {
@@ -2670,8 +2749,8 @@ window.__ModuleLoader__.load({
         onKeyDown: onRailKeyDown,
       },
         h('div', { className: 't3mp-rail-inner' },
-          h('button', {
-            type: 'button',
+          h(Button, {
+            size: 'sm',
             'data-t3mp-rail': 'favorites',
             className: pane === FAVORITES_PANE ? 't3mp-rail-button t3mp-rail-on' : 't3mp-rail-button',
             'aria-pressed': pane === FAVORITES_PANE,
@@ -2681,9 +2760,8 @@ window.__ModuleLoader__.load({
             onClick: () => { railSelect(FAVORITES_PANE) },
           }, RAIL_STAR_EL),
           h('div', { className: 't3mp-rail-divider' }),
-          catalogIndex.providers.map(provider => h('button', {
-            key: provider.id,
-            type: 'button',
+          catalogIndex.providers.map(provider => h(Button, {
+            key: provider.id, size: 'sm', tabIndex: -1,
             'data-t3mp-rail': provider.id,
             className: pane === provider.id ? 't3mp-rail-button t3mp-rail-on' : 't3mp-rail-button',
             'aria-pressed': pane === provider.id,
@@ -2709,22 +2787,20 @@ window.__ModuleLoader__.load({
       ])
 
       const header = useMemo(() => h('div', { className: 't3mp-search' },
-        h('div', { className: 't3mp-search-inner' },
-          SEARCH_ICON_EL,
-          h('input', {
-            ref: searchRef,
-            className: 't3mp-search-input',
-            type: 'text',
-            value: query,
-            placeholder: t('search.placeholder'),
-            'aria-label': t('search.placeholder'),
-            autoComplete: 'off',
-            spellCheck: false,
-            onChange: onSearchChange,
-            onKeyDown: onSearchKeyDown,
-            onMouseDown: stopMouseDown,
-          }),
-        ),
+        h(Input, {
+          ref: searchRef,
+          icon: SEARCH_ICON_EL,
+          className: 't3mp-search-input',
+          type: 'text',
+          value: query,
+          placeholder: t('search.placeholder'),
+          'aria-label': t('search.placeholder'),
+          autoComplete: 'off',
+          spellCheck: false,
+          onChange: onSearchChange,
+          onKeyDown: onSearchKeyDown,
+          onMouseDown: stopMouseDown,
+        }),
       ), [onSearchChange, onSearchKeyDown, query, stopMouseDown, t])
 
       // Background reloads can follow a selection without reopening the picker.
@@ -2735,10 +2811,11 @@ window.__ModuleLoader__.load({
         && (lastActionRef.current === 'load' || state.routable === null)
       const statusNodes = useMemo(() => {
         const nodes = []
+        const retry = h(Button, { size: 'sm', className: 't3mp-retry', onClick: reload }, t('action.retry'))
         if (effortPane) {
           nodes.push(h('div', { className: 't3mp-pane-head', key: 'pane-head' },
-            h('button', {
-              type: 'button',
+            h(Button, {
+              size: 'sm',
               className: 't3mp-back',
               onMouseDown: preventMouseDown,
               onClick: backToModels,
@@ -2747,39 +2824,23 @@ window.__ModuleLoader__.load({
         } else {
           if (showLoadError) {
             nodes.push(h('div', { className: 't3mp-error', key: 'error' },
-              h('span', {}, t('error.load', { message: state.error })),
-              h('button', { type: 'button', className: 't3mp-retry', onClick: reload }, t('action.retry')),
+              h('span', { role: 'alert' }, t('error.load', { message: state.error })),
+              retry,
+            ))
+          }
+          for (const failure of state.failures) {
+            if (failure.id !== current?.provider
+              && !relatedProvider(failure.id, routableSet, catalogIndex, favSnap)) continue
+            nodes.push(h('div', { className: 't3mp-warning', key: `failure:${failure.id}` },
+              h('span', { role: 'status' }, t('warning.groupLoad', { name: failure.name, message: failure.message })),
+              retry,
             ))
           }
           if (compact && state.status === 'ready') {
-            nodes.push(h('div', { className: 't3mp-setup', key: 'setup' },
+            nodes.unshift(h('div', { className: 't3mp-setup', key: 'setup' },
               h('strong', {}, t('empty.setup')),
               h('div', {}, t('empty.guide')),
-              !state.failures.length
-                ? h('button', { type: 'button', className: 't3mp-retry', onClick: reload }, t('action.retry'))
-                : null,
-            ))
-          }
-          const other = []
-          for (let i = 0; i < state.failures.length; i += 1) {
-            const failure = state.failures[i]
-            // DSH supplies no failure code. Keep unrelated diagnostics accessible
-            // without treating an optional, disconnected provider as a banner.
-            if (failure.id !== current?.provider && !routableSet?.has(failure.id)
-              && !catalogIndex.providerMetaById.has(failure.id)
-              && !favSnap.list.some(item => item.provider === failure.id)) {
-              other.push(h('div', { key: failure.id }, t('warning.groupLoad', failure)))
-              continue
-            }
-            nodes.push(h('div', { className: 't3mp-warning', key: `failure:${failure.id}` },
-              h('span', {}, t('warning.groupLoad', { name: failure.name, message: failure.message })),
-              h('button', { type: 'button', className: 't3mp-retry', onClick: reload }, t('action.retry')),
-            ))
-          }
-          if (other.length) {
-            nodes.push(h('details', { className: 't3mp-details', key: 'details' },
-              h('summary', {}, t('status.details')), other,
-              h('button', { type: 'button', className: 't3mp-retry', onClick: reload }, t('action.retry')),
+              nodes.length ? null : retry,
             ))
           }
         }
@@ -2787,8 +2848,8 @@ window.__ModuleLoader__.load({
       }, [backToModels, catalogIndex, compact, current?.provider, effortPane, favSnap, preventMouseDown,
         reload, routableSet, showLoadError, state.error, state.failures, state.status, t])
 
-      const effortRow = useMemo(() => (showEffortRow ? h('button', {
-        type: 'button',
+      const effortRow = useMemo(() => (showEffortRow ? h(Button, {
+        size: 'sm',
         className: 't3mp-effort-row',
         title: effortContext,
         disabled: current === null,
@@ -2801,7 +2862,7 @@ window.__ModuleLoader__.load({
         EFFORT_CHEVRON_EL,
       ) : false), [current, effortContext, effortLabel, openEffortPane, pane, preventMouseDown, showEffortRow, t])
 
-      return h('div', {
+      return h(MenuSurface, {
         ref: panelRef,
         className: compact ? 't3mp-panel t3mp-compact' : 't3mp-panel',
         tabIndex: -1,
@@ -2816,6 +2877,8 @@ window.__ModuleLoader__.load({
           h('div', {
             ref: listRef,
             className: 't3mp-list scrollable',
+            role: visibleCount ? 'menu' : undefined,
+            'aria-label': visibleCount ? (effortPane ? t('effort.row') : t('panel.aria')) : undefined,
             onPointerMove: onListPointerMove,
             onPointerOut: onListPointerOut,
             onMouseDown: onListMouseDown,
@@ -2906,7 +2969,9 @@ window.__ModuleLoader__.load({
         [currentProvider, triggerBrand, triggerProviderName],
       )
 
-      const reload = useCallback(() => {
+      const reload = useCallback((event) => {
+        // Loading can unmount Retry. Keep Escape in the dialog without refocusing on completion.
+        if (event.currentTarget === document.activeElement) panelRef.current?.focus({ preventScroll: true })
         lastActionRef.current = 'load'
         void routable.load(source, true)
       }, [routable, source])
@@ -3039,12 +3104,12 @@ window.__ModuleLoader__.load({
         onBlur: onRootBlur,
         onMouseDown: onRootMouseDown,
       },
-        h('button', {
-          ref: triggerRef,
-          type: 'button',
+        h(Button, {
+          ref: triggerRef, size: 'sm',
           className: 't3mp-trigger',
           'aria-label': triggerAria,
           'aria-haspopup': 'dialog',
+          'aria-keyshortcuts': IS_COMMAND_PLATFORM ? 'Meta+Shift+M' : 'Control+Shift+M',
           'aria-expanded': open,
           title: `${triggerLabel} · ${TOGGLE_LABEL}`,
           disabled: locked,
@@ -3062,7 +3127,7 @@ window.__ModuleLoader__.load({
             : null,
           h('span', { className: 't3mp-trigger-label' }, modelLabel),
           triggerUnavailable && currentEntry !== null
-            ? h('span', { className: 't3mp-badge' }, t('badge.unavailable'))
+            ? h(Tag, { className: 't3mp-badge', tone: 'warning' }, t('badge.unavailable'))
             : null,
           open ? CHEVRON_OPEN_EL : CHEVRON_CLOSED_EL,
         ),
@@ -3089,7 +3154,9 @@ window.__ModuleLoader__.load({
           }),
           document.body,
         ) : null,
-        toast === null ? null : h('div', { key: toast.seq, className: 't3mp-toast', role: 'status' }, toast.text),
+        // Unlike a transient Toast, a failed selection stays readable until the next open.
+        toast === null ? null : h('div', { key: toast.seq, className: 't3mp-toast', role: 'status' },
+          h(IconWarningOutlineRegular), toast.text),
       )
     }
 
@@ -3107,16 +3174,11 @@ window.__ModuleLoader__.load({
     const CSS = `
 .t3mp-root { position: relative; min-width: 0; }
 
-.t3mp-trigger {
-  display: flex; align-items: center; gap: 4px; min-width: 0;
-  max-width: 220px; max-width: min(360px, 45cqw); height: 28px; padding: 0 4px 0 8px;
-  border: none; border-radius: 24px; outline: none; background: transparent;
-  color: var(--dsw-alias-label-secondary);
-  font-size: 13px; line-height: 20px; font-weight: 500; cursor: pointer;
+.t3mp-root .t3mp-trigger {
+  min-width: 0; max-width: 220px; max-width: min(360px, 45cqw); padding: 0 4px 0 8px;
+  border-radius: 24px; color: var(--dsw-alias-label-secondary); font-size: 13px; font-weight: 500;
 }
-.t3mp-trigger:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
 .t3mp-trigger:focus-visible { box-shadow: 0 0 0 2px var(--dsw-alias-border-l3); }
-.t3mp-trigger:disabled { color: var(--dsw-alias-label-dimmed); cursor: default; }
 .t3mp-trigger-label {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   display: var(--dsh-composer-model-text-display, block);
@@ -3125,20 +3187,14 @@ window.__ModuleLoader__.load({
 .t3mp-chevron { flex: 0 0 auto; color: var(--dsw-alias-label-caption); transition: transform 120ms ease; }
 .t3mp-chevron-open { transform: rotate(180deg); }
 
-.t3mp-badge {
-  flex: 0 0 auto; padding: 0 5px; border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: 6px; color: var(--dsw-alias-label-caption);
-  font-size: 10px; line-height: 15px; font-weight: 500; white-space: nowrap;
-}
+.t3mp-badge { flex: none; }
 
-.t3mp-panel {
+.t3mp-panel[role=dialog] {
   position: fixed; left: 0; top: 0; visibility: hidden; z-index: 1100; display: flex; flex-direction: row;
   width: ${PANEL_WIDTH}px; max-width: calc(100vw - 24px);
   height: ${PANEL_MAX_HEIGHT}px; max-height: calc(100vh - 24px);
-  overflow: hidden; padding: 0; border: 0; border-radius: 16px;
+  overflow: hidden; padding: 0; border: 0; border-radius: var(--dsw-radius-xl, 20px);
   contain: layout style;
-  background: var(--dsw-specific-menu);
-  backdrop-filter: var(--dsw-menu-backdrop-filter);
   --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
   box-shadow: var(--dsw-elevation-prominent);
   color: var(--dsw-alias-label-primary);
@@ -3151,76 +3207,83 @@ window.__ModuleLoader__.load({
 .t3mp-compact .t3mp-list { scrollbar-gutter: auto; padding: 8px 4px; }
 .t3mp-setup { padding: 6px 12px; font-size: 13px; line-height: 1.6; color: var(--dsw-alias-label-secondary); }
 .t3mp-setup strong { display: block; color: var(--dsw-alias-label-primary); font-size: 14px; font-weight: 600; }
-.t3mp-details { padding: 4px 12px; font-size: 12px; line-height: 1.6; color: var(--dsw-alias-label-caption); overflow-wrap: anywhere; }
-.t3mp-details summary { cursor: pointer; }
-.t3mp-details[open] { overflow-y: auto; max-height: 112px; }
 
-.t3mp-rail { width: 44px; flex: 0 0 44px; overflow: hidden; contain: layout style paint; background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 55%, transparent); }
+.t3mp-rail { width: 52px; flex: 0 0 52px; overflow: hidden; contain: layout style paint; background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 55%, transparent); }
 .t3mp-rail-inner {
-  box-sizing: border-box; display: flex; flex-direction: column; gap: 4px;
-  padding: 4px; height: 100%; overflow-y: auto; scrollbar-width: none;
+  box-sizing: border-box; display: flex; flex-direction: column; align-items: center; gap: 2px;
+  padding: 8px; height: 100%; overflow-y: auto; scrollbar-width: none;
 }
 .t3mp-rail-inner::-webkit-scrollbar { display: none; }
-.t3mp-rail-button {
-  position: relative; display: flex; align-items: center; justify-content: center;
-  width: 36px; height: 36px; flex: 0 0 auto; border: none; border-radius: 8px;
-  background: transparent; color: var(--dsw-alias-label-secondary); cursor: pointer; padding: 0;
-  transition: background-color 120ms ease;
+.t3mp-rail .t3mp-rail-button {
+  position: relative; width: 34px; height: 34px; flex: none; padding: 0;
 }
-.t3mp-rail-button:hover { background: color-mix(in srgb, var(--dsw-specific-menu) 88%, var(--dsw-alias-label-primary)); }
-.t3mp-rail-button:focus-visible { outline: none; background: color-mix(in srgb, var(--dsw-specific-menu) 88%, var(--dsw-alias-label-primary)); }
 .t3mp-rail-on::after {
-  content: ''; position: absolute; right: -4px; top: 50%; width: 3px; height: 20px;
+  content: ''; position: absolute; right: -9px; top: 50%; width: 3px; height: 20px;
   transform: translateY(-50%); border-radius: 999px 0 0 999px; background: var(--dsw-alias-brand-primary);
 }
-.t3mp-rail-divider { height: 1px; margin: 0 2px 4px; background: var(--dsw-alias-border-l1); }
+.t3mp-rail-divider { flex: none; align-self: stretch; height: 1px; margin: 0 2px 4px; background: var(--dsw-alias-border-l1); }
 .t3mp-rail-icon { color: var(--dsw-alias-label-primary); }
 
 .t3mp-main { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; overflow: hidden; background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 40%, transparent); }
 .t3mp-main-full { border-left: none; }
 .t3mp-rail + .t3mp-main { border-left: 1px solid var(--dsw-alias-border-l1); }
 
-.t3mp-search { padding: 8px 8px 0; flex: 0 0 auto; }
-.t3mp-search-inner {
-  display: flex; align-items: center; gap: 6px; height: 30px;
-  border-bottom: 1px solid var(--dsw-alias-border-l1); padding-bottom: 10px;
+.t3mp-panel :is(.t3mp-search-input, .t3mp-rail-button, .t3mp-row, .t3mp-star, .t3mp-retry) {
+  border-radius: var(--dsw-radius-lg, 16px);
 }
-.t3mp-search-inner:focus-within { border-bottom-color: var(--dsw-alias-border-l3); }
-.t3mp-search-icon { flex: 0 0 auto; color: var(--dsw-alias-label-caption); opacity: 0.7; }
-.t3mp-search-input {
-  flex: 1 1 auto; min-width: 0; border: none; outline: none; background: transparent;
-  color: var(--dsw-alias-label-primary); font-size: 13px; line-height: 26px; font-family: inherit; padding: 0;
-}
-.t3mp-search-input::placeholder { color: var(--dsw-alias-label-caption); }
+.t3mp-search { padding: 8px 12px 0; flex: 0 0 auto; }
+.t3mp-search .t3mp-search-input { box-sizing: border-box; width: 100%; min-width: 0; height: 34px; gap: 8px; }
+.t3mp-search-input input { padding-inline: 0; }
 
 /* Plugin details supplies the column and the theme; keep the controls fluid. */
 .t3mp-settings {
-  container: t3mp-settings / inline-size; display: grid; width: 100%; min-width: 0; gap: 22px;
+  --t3mp-action-width: 144px;
+  container: t3mp-settings / inline-size; display: grid; width: 100%; min-width: 0; gap: 24px;
   grid-template-columns: minmax(0, 1fr); font-size: 14px; line-height: 1.45; color: var(--dsw-alias-label-primary);
 }
-.t3mp-settings h3 { font-size: 15px; font-weight: 600; margin: 0 0 8px; }
-.t3mp-settings section + section { padding-top: 4px; }
+.t3mp-settings:lang(zh) { --t3mp-action-width: 104px; }
+.t3mp-settings section > .t3mp-setting-row:first-child { padding-top: 0; }
+.t3mp-settings section:first-child > .t3mp-setting-row { padding-bottom: 0; }
 .t3mp-settings :is(p, [role=status], [role=alert]) {
   display: block; color: var(--dsw-alias-label-secondary); font-size: 13px; margin: 3px 0;
 }
 .t3mp-settings [role=alert] { color: var(--dsw-alias-state-error-primary); }
-.t3mp-setting-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; overflow-wrap: anywhere; }
+.t3mp-details { margin-top: 8px; font-size: 13px; line-height: 1.6; color: var(--dsw-alias-label-secondary); overflow-wrap: anywhere; }
+.t3mp-details summary { cursor: pointer; }
+.t3mp-details .t3mp-retry { height: 34px; border-radius: var(--dsw-radius-lg, 16px); }
+.t3mp-setting-row { display: flex; align-items: center; gap: 12px; padding: 6px 0; overflow-wrap: anywhere; }
+.t3mp-settings [data-t3mp-provider] > .t3mp-setting-row { padding-block: 4px; }
+.t3mp-setting-row :is(button, .t3mp-filter, [data-t3mp-ttl]) { border-radius: var(--dsw-radius-lg, 16px); }
 .t3mp-settings .t3mp-grow { flex: 1; min-width: 0; }
-.t3mp-settings :is(select, button), .t3mp-settings input[type=search] {
-  box-sizing: border-box; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px;
-  padding: 0 10px; min-height: 32px; background: var(--dsw-alias-bg-base); color: inherit; font: inherit;
+.t3mp-settings .t3mp-filter { box-sizing: border-box; height: 34px; padding-inline: 10px; }
+.t3mp-filter input { padding-inline: 0; }
+.t3mp-settings :is([data-t3mp-ttl], [data-t3mp-refresh], [data-t3mp-icon-change], [data-t3mp-saved-only]) {
+  box-sizing: border-box; flex: none; width: var(--t3mp-action-width); height: 34px; padding-inline: 0; font-size: 13px;
 }
-.t3mp-settings :is(select, button) { cursor: pointer; flex: none; }
-.t3mp-settings button:not(:disabled):hover { background: var(--dsw-alias-interactive-bg-hover); }
-.t3mp-settings button:disabled { opacity: .55; cursor: default; }
-.t3mp-settings :focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
-.t3mp-settings label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
-.t3mp-settings input[type=checkbox] { accent-color: var(--dsw-alias-brand-primary); margin: 0; }
+.t3mp-settings [data-t3mp-saved-only] { display: flex; align-items: center; }
+.t3mp-ttl-field { display: grid; align-items: center; flex: none; }
+.t3mp-settings [data-t3mp-ttl] {
+  grid-area: 1 / 1; appearance: none; padding-inline: 11px 32px;
+  cursor: pointer; border: 1px solid var(--dsw-alias-border-l3);
+  background: var(--dsw-alias-bg-base); color: inherit; font: inherit;
+}
+.t3mp-ttl-arrow { grid-area: 1 / 1; justify-self: end; margin-inline-end: 9px; pointer-events: none; }
+@media (forced-colors: active) {
+  .t3mp-settings [data-t3mp-ttl] { appearance: auto; padding-inline: 7px; }
+  .t3mp-ttl-arrow { display: none; }
+}
+/* Paint the native outline on the border, not one pixel inside the control. */
+.t3mp-settings :is([data-t3mp-refresh], [data-t3mp-icon-change], [data-t3mp-icon-reset]) {
+  border-color: var(--dsh-button-outline-color, var(--dsw-alias-border-l3)); box-shadow: none;
+}
+.t3mp-settings [data-t3mp-icon-reset] { flex: none; height: 34px; font-size: 13px; }
+.t3mp-settings [data-t3mp-clear] { flex: none; white-space: nowrap; }
+.t3mp-settings [data-t3mp-ttl]:focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
 .t3mp-settings :is([data-t3mp-icon-change], [data-t3mp-icon-reset]) svg { display: none; }
 .t3mp-pages { justify-content: flex-end; font-variant-numeric: tabular-nums; }
 .t3mp-settings .t3mp-provider-toggle {
-  display: flex; align-items: center; flex: 1; min-width: 0; gap: 8px; padding: 0 6px 0 0;
-  text-align: left; border: 0; background: transparent;
+  display: flex; align-items: center; flex: 1; min-width: 0; gap: 8px; padding: 0;
+  text-align: left; height: 34px; font-size: 14px;
 }
 .t3mp-settings [data-t3mp-provider] .t3mp-grow, .t3mp-saved-level {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -3231,23 +3294,22 @@ window.__ModuleLoader__.load({
 .t3mp-preference-list { overflow-y: auto; overflow-anchor: none; padding-inline: 20px 6px; }
 .t3mp-settings [data-t3mp-preference] { box-sizing: border-box; padding: 0; }
 .t3mp-settings .t3mp-preference-list [data-t3mp-favorite] {
-  padding: 0; display: grid; place-items: center; width: 32px; border: 0; background: transparent;
+  flex: none; padding: 0; width: 28px;
   color: var(--dsw-alias-label-secondary);
 }
 .t3mp-settings .t3mp-preference-list [aria-pressed=true] { color: #eab308; }
 @container t3mp-settings (max-width: 420px) {
   .t3mp-setting-row { gap: 6px; }
   .t3mp-settings section > .t3mp-setting-row { flex-wrap: wrap; }
-  .t3mp-settings section > .t3mp-setting-row .t3mp-grow { flex-basis: 100px; }
-  .t3mp-settings :is(select, button) { font-size: 13px; padding-inline: 6px; }
-  .t3mp-settings .t3mp-provider-toggle { gap: 4px; padding: 0; }
+  .t3mp-settings section > .t3mp-setting-row .t3mp-grow { flex-basis: 100%; }
+  .t3mp-settings :is([data-t3mp-icon-change], [data-t3mp-icon-reset], [data-t3mp-clear]) { padding-inline: 6px; }
+  .t3mp-settings .t3mp-provider-toggle { gap: 4px; }
   .t3mp-preference-list { padding-inline: 3px 6px; }
   .t3mp-saved-level { max-width: 30%; }
   .t3mp-saved-level > span { display: none; }
 }
 @container t3mp-settings (max-width: 360px) {
-  .t3mp-settings section > .t3mp-setting-row .t3mp-grow { flex-basis: 100%; }
-  .t3mp-settings :is([data-t3mp-icon-change], [data-t3mp-icon-reset]) { display: grid; place-items: center; width: 32px; }
+  .t3mp-settings :is([data-t3mp-icon-change], [data-t3mp-icon-reset]) { display: grid; place-items: center; width: 34px; }
   .t3mp-settings :is([data-t3mp-icon-change], [data-t3mp-icon-reset]) svg { display: block; }
   .t3mp-settings :is([data-t3mp-icon-change], [data-t3mp-icon-reset]) span { display: none; }
 }
@@ -3256,7 +3318,9 @@ window.__ModuleLoader__.load({
 .t3mp-list {
   flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
   contain: layout style paint;
-  padding: 6px 2px; scrollbar-gutter: stable both-edges;
+  /* Align rows to the search field; only the trailing edge needs a scrollbar gutter. */
+  scrollbar-gutter: stable;
+  padding: 6px 12px; padding-inline-end: calc(12px - var(--dsh-scrollbar-width, 5px));
 }
 .t3mp-virtual { box-sizing: border-box; }
 .t3mp-status, .t3mp-empty { padding: 12px 12px; color: var(--dsw-alias-label-caption); font-size: 12px; }
@@ -3267,70 +3331,49 @@ window.__ModuleLoader__.load({
   color: var(--dsw-alias-label-secondary);
 }
 .t3mp-warning { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 12%, transparent); }
-.t3mp-retry {
-  border: none; background: transparent; color: var(--dsw-alias-link);
-  font: inherit; cursor: pointer; padding: 0 4px; flex: 0 0 auto;
-}
+.t3mp-retry { flex: none; }
+.t3mp-error > span, .t3mp-warning > span { overflow-wrap: anywhere; }
 
 .t3mp-section { margin-bottom: 4px; }
-.t3mp-section-head { display: flex; align-items: center; gap: 6px; padding: 6px 8px 2px; contain: layout style; }
-.t3mp-row + .t3mp-section-head { margin-top: 4px; }
+.t3mp-section-head { display: flex; align-items: center; gap: 6px; padding: 6px 8px 2px 12px; contain: layout style; }
+.t3mp-model-row + .t3mp-section-head { margin-top: 4px; }
 .t3mp-section-glyph { transform: scale(0.875); transform-origin: left center; }
 .t3mp-section-name { font-size: 11px; font-weight: 600; letter-spacing: 0.02em; color: var(--dsw-alias-label-caption); text-transform: none; }
 
-.t3mp-row {
-  --t3mp-row-gap: 2px;
-  position: relative; display: flex; align-items: center; gap: 12px; width: 100%; max-width: 100%; min-width: 0;
-  padding: 8px; border: none; border-radius: 8px; background: transparent;
-  color: inherit; text-align: left; cursor: pointer; font-family: inherit;
-  contain: layout style;
+.t3mp-model-row { position: relative; contain: layout style; }
+.t3mp-list .t3mp-row {
+  position: relative; display: flex; width: 100%; min-width: 0; height: ${DEFAULT_ROW_HEIGHT}px;
+  gap: 6px; padding: 0 8px 0 9px; text-align: left;
 }
-.t3mp-row + .t3mp-row { margin-top: var(--t3mp-row-gap); }
-/* Keep the painted gap, but bridge its pointer area between adjacent rows without :has(). */
-.t3mp-row + .t3mp-row::before {
-  content: ''; position: absolute; inset: auto 0 100%; height: var(--t3mp-row-gap);
+.t3mp-model-row .t3mp-row { padding-right: 40px; }
+.t3mp-model-row + .t3mp-model-row, .t3mp-row + .t3mp-row { margin-top: ${ROW_GAP}px; }
+/* Bridge the painted gap without moving the star inside the choice button. */
+.t3mp-model-row + .t3mp-model-row > .t3mp-row::before, .t3mp-row + .t3mp-row::before {
+  content: ''; position: absolute; inset: auto 0 100%; height: ${ROW_GAP}px;
 }
-.t3mp-row-active { background: color-mix(in srgb, var(--dsw-specific-menu) 88%, var(--dsw-alias-label-primary)); }
-.t3mp-row-disabled { opacity: 0.5; cursor: not-allowed; }
-.t3mp-row-main { min-width: 0; flex: 1 1 auto; }
-.t3mp-row-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
-.t3mp-row-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; font-weight: 500; line-height: 1.35; }
-.t3mp-row-end { display: flex; align-items: center; gap: 6px; flex: 0 0 auto; }
-.t3mp-check { color: var(--dsw-alias-label-primary); flex: 0 0 auto; }
-.t3mp-kbd {
-  display: inline-flex; align-items: center; height: 16px; padding: 0 6px;
-  border: 1px solid var(--dsw-alias-border-l1); border-radius: 4px;
-  background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 60%, transparent);
-  color: var(--dsw-alias-label-caption); font-family: inherit; font-size: 10px; line-height: 1;
+/* A parked cursor must not paint a second active row during keyboard navigation. */
+.t3mp-list .t3mp-row:not(.t3mp-row-active):hover { background: transparent; }
+.t3mp-list .t3mp-row-active { background: var(--dsw-alias-interactive-bg-hover); }
+.t3mp-row-title { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+.t3mp-row-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+.t3mp-check { flex: none; }
+.t3mp-model-row .t3mp-star {
+  position: absolute; top: 50%; transform: translateY(-50%); right: 6px; width: 28px;
+  padding: 0; color: var(--dsw-alias-label-caption);
 }
-.t3mp-star {
-  display: inline-flex; align-items: center; justify-content: center;
-  width: 22px; height: 22px; border-radius: 6px; cursor: pointer;
-  color: var(--dsw-alias-label-caption); opacity: 0.64; transition: opacity 100ms ease, color 100ms ease;
-}
-.t3mp-row-active .t3mp-star { opacity: 1; }
-.t3mp-star-on { opacity: 1; color: #eab308; }
+.t3mp-model-row .t3mp-star-on { color: #eab308; }
+.t3mp-list :is(.t3mp-row, .t3mp-star):focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }
 
-.t3mp-effort-row {
-  display: flex; align-items: center; gap: 8px; flex: 0 0 auto;
-  margin: 0; padding: 8px 12px; border: none; border-top: 1px solid var(--dsw-alias-border-l1);
-  background: transparent; color: var(--dsw-alias-label-secondary);
-  font-family: inherit; font-size: 12px; cursor: pointer; text-align: left;
+.t3mp-panel .t3mp-effort-row {
+  flex: none; height: 36px; gap: 8px; padding-inline: 21px 25px; border-radius: 0;
+  border-top: 1px solid var(--dsw-alias-border-l1); text-align: left;
 }
-.t3mp-effort-row:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-specific-menu) 88%, var(--dsw-alias-label-primary)); }
-.t3mp-effort-row:disabled { opacity: 0.5; cursor: default; }
 .t3mp-effort-label { flex: 0 1 auto; max-width: 70%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-caption); }
 .t3mp-effort-value { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-primary); }
 .t3mp-effort-chevron { flex: 0 0 auto; color: var(--dsw-alias-label-caption); }
 
+.t3mp-back, .t3mp-retry { white-space: nowrap; }
 .t3mp-pane-head { display: flex; padding: 8px 12px 4px; flex: 0 0 auto; }
-.t3mp-back {
-  display: inline-flex; align-items: center; gap: 4px; border: none; background: transparent;
-  color: var(--dsw-alias-link); font-family: inherit; font-size: 12px; cursor: pointer; padding: 0;
-  white-space: nowrap;
-}
-.t3mp-back-icon { transform: rotate(180deg); }
-
 .t3mp-trigger-glyph, .t3mp-rail-glyph, .t3mp-row-glyph, .t3mp-section-glyph {
   display: inline-flex; align-items: center; justify-content: center;
   width: 16px; height: 16px; border-radius: 4px; flex: 0 0 auto;
@@ -3357,9 +3400,11 @@ window.__ModuleLoader__.load({
 body:not([data-ds-dark-theme]) [data-t3mp-icon-theme="dark"],
 body[data-ds-dark-theme] [data-t3mp-icon-theme="light"] { display: none; }
 
+.t3mp-toast > svg { flex: none; color: var(--dsw-alias-state-warn-primary); }
 .t3mp-toast {
+  display: flex; gap: 6px; width: max-content; overflow-wrap: anywhere;
   position: absolute; bottom: calc(100% + 8px); right: 0; z-index: 1200;
-  max-width: 320px; padding: 8px 10px; border-radius: 10px;
+  max-width: min(320px, 75vw); padding: 8px 10px; border-radius: 10px;
   background: var(--dsw-alias-bg-overlay); box-shadow: var(--dsw-elevation-prominent);
   color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 1.4;
 }
