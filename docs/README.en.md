@@ -20,11 +20,13 @@ Restart DSH and reload the page.
 
 1. Click the model name below the composer. Type to search or star a model to keep it handy.
 2. Choose a model and a reasoning effort. Select **Default** to clear the saved level. The picker also falls back to the default if that level is no longer available.
-3. To customize a provider, open its tab and click **Change icon**. Choose a PNG, JPEG or WebP file up to 2 MiB. Click **Reset** to restore the automatic icon.
+3. Open **Plugins → T3 Model Picker → Settings**. Expand a provider or search for a model to manage favorites and clear saved reasoning levels. Click **Change icon** next to a provider to choose a local PNG, JPEG or WebP image up to 2 MiB.
+
+The picker caches the model list for 5 minutes by default. When the cache expires, the list refreshes in the background if the picker is open, or the next time you open it. You can change the interval or refresh the list immediately in the plugin settings.
 
 ## Where are preferences saved?
 
-Reasoning preferences and custom icons stay in this browser. Images are never uploaded. DSH matches provider addresses locally and sends only icon identifiers to the picker.
+Reasoning preferences, custom icons and the cache interval stay in this browser. Images are never uploaded. DSH matches provider addresses locally and sends only icon identifiers to the picker.
 
 ---
 

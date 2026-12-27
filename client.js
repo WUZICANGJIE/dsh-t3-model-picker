@@ -52,6 +52,8 @@ window.__ModuleLoader__.load({
 
     /** Favorites persistence key; the value is a JSON array of `{ provider, model }`. */
     const FAVORITES_KEY = 'dsh.t3-model-picker.favorites.v1'
+    const TTL_KEY = 'dsh.t3-model-picker.catalog-ttl.v1'
+    const TTL_OPTIONS = [1, 5, 15, 30, 60]
 
     const ICONS_KEY = 'dsh.t3-model-picker.provider-icons.v1'
     const ICON_SIDE = 64
@@ -114,6 +116,34 @@ window.__ModuleLoader__.load({
     const DEFAULT_VIEWPORT_HEIGHT = 264
 
     const EN = {
+      'settings.saved': 'Saved only',
+      'settings.previous': 'Previous',
+      'settings.next': 'Next',
+      'settings.noSaved': 'No favorites or saved reasoning efforts.',
+      'settings.models': 'Models and providers',
+      'settings.effort': 'Reasoning effort: ',
+      'settings.clear': 'Clear',
+      'settings.clearFor': 'Clear saved reasoning effort for {name}',
+      'settings.read': 'Could not read saved preferences.',
+      'settings.low': 'Low',
+      'settings.medium': 'Medium',
+      'settings.high': 'High',
+      'settings.minimal': 'Minimal',
+      'settings.xhigh': 'Extra high',
+      'settings.max': 'Max',
+      'settings.none': 'None',
+      'settings.off': 'Off',
+      'settings.search': 'Search models or providers…',
+      'settings.catalog': 'Model list',
+      'settings.ttl': 'Cache duration',
+      'settings.minute': '1 minute',
+      'settings.minutes': '{count} minutes',
+      'settings.refresh': 'Refresh now',
+      'settings.refreshing': 'Refreshing…',
+      'settings.failed': 'Refresh failed. Try again later.',
+      'settings.busy': 'Wait for model selection to finish.',
+      'settings.updated': 'Model list refreshed.',
+      'settings.storage': 'Could not save changes in this browser.',
       'trigger.fallback': 'Select model',
       'trigger.aria': 'Select model, current {model}',
       'trigger.ariaEffort': 'Select model, current {model}, reasoning effort {effort}',
@@ -157,11 +187,40 @@ window.__ModuleLoader__.load({
       'effort.followNamed': 'Default ({level})',
       'effort.back': 'Back',
       'warning.groupLoad': '{name} failed to load: {message}',
+      'group.oneModel': '1 model',
       'group.models': '{count} models',
       'shortcut.aria': 'Shortcut {label}',
     }
 
     const ZH = {
+      'settings.saved': '仅看已保存',
+      'settings.previous': '上一页',
+      'settings.next': '下一页',
+      'settings.noSaved': '暂无收藏或已记住的推理强度。',
+      'settings.models': '模型与提供方',
+      'settings.effort': '推理强度：',
+      'settings.clear': '清除',
+      'settings.clearFor': '清除 {name} 记住的推理强度',
+      'settings.read': '无法读取已保存的偏好。',
+      'settings.low': '低',
+      'settings.medium': '中',
+      'settings.high': '高',
+      'settings.minimal': '最低',
+      'settings.xhigh': '超高',
+      'settings.max': '最高',
+      'settings.none': '无',
+      'settings.off': '关闭',
+      'settings.search': '搜索模型或提供方…',
+      'settings.catalog': '模型列表',
+      'settings.ttl': '缓存时间',
+      'settings.minute': '1 分钟',
+      'settings.minutes': '{count} 分钟',
+      'settings.refresh': '立即刷新',
+      'settings.refreshing': '正在刷新…',
+      'settings.failed': '刷新失败，请稍后重试。',
+      'settings.busy': '请等待模型切换完成。',
+      'settings.updated': '模型列表已刷新。',
+      'settings.storage': '无法在此浏览器保存更改。',
       'trigger.fallback': '选择模型',
       'trigger.aria': '选择模型，当前 {model}',
       'trigger.ariaEffort': '选择模型，当前 {model}，推理等级 {effort}',
@@ -205,6 +264,7 @@ window.__ModuleLoader__.load({
       'effort.followNamed': '默认（{level}）',
       'effort.back': '返回',
       'warning.groupLoad': '{name} 加载失败：{message}',
+      'group.oneModel': '1 个模型',
       'group.models': '{count} 个模型',
       'shortcut.aria': '快捷键 {label}',
     }
@@ -418,8 +478,33 @@ window.__ModuleLoader__.load({
 
     // One origin-local key per exact pair: other sessions/tabs can choose a
     // different model without overwriting this preference. Never key on labels.
+    const EFFORT_PREFIX = 'dsh.t3-model-picker.effort.v1:'
+    const effortListeners = new Set()
     function effortKey(provider, model) {
-      return `dsh.t3-model-picker.effort.v1:${JSON.stringify([provider, model])}`
+      return EFFORT_PREFIX + JSON.stringify([provider, model])
+    }
+
+    // Include saved overrides for models no longer offered, without reading
+    // other applications' values or rewriting any of the original keys.
+    function readEfforts() {
+      const efforts = new Map()
+      try {
+        const storage = window.localStorage
+        for (const key of Object.keys(storage)) {
+          if (!key.startsWith(EFFORT_PREFIX)) continue
+          const id = key.slice(EFFORT_PREFIX.length)
+          let pair
+          try { pair = JSON.parse(id) } catch { continue }
+          if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(part => typeof part === 'string')
+            || key !== effortKey(...pair)) continue
+          const level = storage.getItem(key)
+          if (level) efforts.set(id, { provider: pair[0], model: pair[1], level })
+        }
+        return efforts
+      } catch (error) {
+        warnFailure('effort', 'read', 'storage', error)
+        return null
+      }
     }
 
     function effortForSwitch(provider, model) {
@@ -440,6 +525,7 @@ window.__ModuleLoader__.load({
         const key = effortKey(provider, model)
         if (reasoningEffort === undefined) window.localStorage.removeItem(key)
         else window.localStorage.setItem(key, reasoningEffort)
+        for (const listener of effortListeners) listener()
         return true
       } catch (error) {
         // Browser preferences are optional; never turn an accepted host
@@ -501,12 +587,15 @@ window.__ModuleLoader__.load({
             ? value.list.filter(entry => !(entry.provider === provider && entry.model === model))
             : [...value.list, { provider, model }]
           value = makeFavoritesSnapshot(nextList)
+          let saved = true
           try {
             window.localStorage.setItem(FAVORITES_KEY, JSON.stringify(nextList))
           } catch (error) {
             warnFailure('favorites', 'write', 'storage', error)
+            saved = false
           }
           for (const listener of [...listeners]) listener()
+          return saved
         },
       }
     }
@@ -721,11 +810,38 @@ window.__ModuleLoader__.load({
       const listeners = new Set()
       const mounted = new Map()
       const loading = new WeakSet()
+      const directoryReads = new WeakMap()
       let latest
       let outstanding = 0
       let pending
       let cycle = 0
       let hostUpdate = false
+      const settingsListeners = new Set()
+      const active = () => mounted.size || settingsListeners.size
+      let minutes = 5
+      try {
+        const saved = Number(window.localStorage.getItem(TTL_KEY))
+        if (TTL_OPTIONS.includes(saved)) minutes = saved
+      } catch (error) { warnFailure('catalog', 'read', 'storage', error) }
+      let settings = { minutes, groups: EMPTY_ARRAY, phase: 'idle' }
+      const update = patch => {
+        settings = { ...settings, ...patch }
+        for (const listener of settingsListeners) listener()
+      }
+      let expiresFrom = Date.now()
+      let cached = false
+      let retryAt = 0
+      let expiryTimer
+      let openCount = 0
+
+      const deadline = () => retryAt || expiresFrom + minutes * 60000
+      const armExpiry = () => {
+        window.clearTimeout(expiryTimer)
+        if (!openCount || document.hidden || latest?.pending || pending !== undefined) return
+        expiryTimer = window.setTimeout(() => {
+          if (!document.hidden && openCount) void load(undefined, true)
+        }, Math.max(0, deadline() - Date.now()))
+      }
 
       const publish = providers => {
         const next = new Set(providers)
@@ -737,18 +853,30 @@ window.__ModuleLoader__.load({
       // Older directories own their own writes. Never overlap two loads on
       // one directory, even when a newer catalog can already be requested.
       const loadDirectory = async entry => {
+        if (latest && directoryReads.get(entry) === latest) return true
         if (loading.has(entry)) return false
+        directoryReads.set(entry, latest)
         loading.add(entry)
         try {
           await entry.load()
           return true
         } catch (error) {
+          directoryReads.delete(entry)
           warnFailure('models', 'load', 'failed', error)
           return false
         } finally { loading.delete(entry) }
       }
 
+      const resolver = ctx.modelDirectories
+      const publicCatalog = typeof resolver.readCatalog === 'function' && typeof resolver.refreshCatalog === 'function'
       const read = async (catalog, fresh) => {
+        if (publicCatalog) {
+          // 0.4 resolves refresh even on failure. An error can retain a stale value.
+          if (fresh) await resolver.refreshCatalog()
+          const state = await resolver.readCatalog()
+          if (state.status !== 'ready' || !state.value) return warnFailure('availability', 'catalog', 'failed')
+          return state.value
+        }
         // DSH 0.3's directory.load() returns a cached ready value. The shared
         // controller is internal, so feature-detect it. Its refresh invalidates
         // stale writes and updates all directory stores; load joins the same RPC.
@@ -762,40 +890,81 @@ window.__ModuleLoader__.load({
         return response.value
       }
 
-      const load = async (directory, fresh = false) => {
+      const load = async (directory, fresh = false, replace = false) => {
         const directories = directory ? [directory] : [...mounted.keys()]
-        if (!directories.length) return false
+        if (!active()) return false
+        // A wake or host event already queued a read. A manual retry can
+        // bring it forward; ordinary opens just wait for that generation.
+        if (!replace && pending !== undefined) {
+          if (!fresh || latest?.pending) return false
+          cancel()
+        }
         for (const entry of mounted.keys()) {
           const state = entry.store.getSnapshot()
-          if (state.status === 'selecting' || state.pending) return false
+          if (state.status === 'selecting' || state.pending) {
+            update({ phase: 'busy' })
+            retryAt = Date.now() + 1500
+            armExpiry()
+            return false
+          }
         }
-        const candidate = directories[0].catalog
+        const candidate = publicCatalog ? null : directories[0]?.catalog ?? resolver.catalog
         const shared = typeof candidate?.refresh === 'function' && typeof candidate.load === 'function'
           ? candidate : null
+        if (!replace && !fresh) {
+          if (Date.now() < retryAt) return false
+          if (Date.now() >= deadline()) fresh = true
+          else if (cached) {
+            if (!publicCatalog && !shared && directory) return loadDirectory(directory)
+            return true
+          }
+        }
         // Neither RPC accepts AbortSignal. Allow a replacement for a hung
         // pre-sleep operation, but never let a stream of signals pile up reads.
-        if (directory && latest?.pending) {
-          if (!shared) await loadDirectory(directory)
+        if (latest?.pending && !replace) {
+          if (!publicCatalog && !shared && directory) await loadDirectory(directory)
           return false
         }
-        if (outstanding >= 2) return false
+        if (outstanding >= 2) {
+          update({ phase: 'failed' })
+          retryAt = Date.now() + 30000
+          armExpiry()
+          return false
+        }
         const request = { pending: true }
         latest = request
         outstanding++
+        update({ phase: 'loading' })
         const routes = read(shared, fresh).then(result => {
           if (!result || latest !== request) return false
+          // Only older availability RPCs may return routes without a catalog.
+          const routesOnly = !publicCatalog && !shared && result.groups === undefined
+          const validGroups = Array.isArray(result.groups) && result.groups.every(group =>
+            typeof group?.id === 'string' && typeof group.name === 'string' && Array.isArray(group.models))
+          if (!Array.isArray(result.routableProviders) || (!routesOnly && !validGroups)) {
+            warnFailure('availability', 'catalog', 'invalid')
+            return false
+          }
           publish(result.routableProviders)
+          if (!routesOnly) update({ groups: result.groups })
+          cached = !routesOnly
+          expiresFrom = Date.now()
+          retryAt = 0
           return true
         }).catch(error => {
           if (latest === request) warnFailure('availability', 'catalog', 'failed', error)
           return false
         }).finally(() => {
-          request.pending = false
           outstanding--
         })
-        const loads = shared && (fresh || !directory) ? [] : directories.map(loadDirectory)
+        const loads = publicCatalog || (shared && (fresh || !directory)) ? [] : directories.map(loadDirectory)
         const results = await Promise.all([routes, ...loads])
-        return latest === request && results.every(Boolean) && value.size > 0 && directories.every(entry => {
+        request.pending = false
+        if (latest !== request) return false
+        update({ phase: results[0] ? 'ready' : 'failed' })
+        if (!results[0] && (fresh || shared || publicCatalog)) retryAt = Date.now() + 30000
+        armExpiry()
+        return results.every(Boolean) && value.size > 0 && directories.every(entry => {
           const state = entry.store.getSnapshot()
           return state.status === 'ready' && state.groups.length > 0
             && (!state.current || value.has(state.current.provider))
@@ -807,28 +976,40 @@ window.__ModuleLoader__.load({
         window.clearTimeout(pending)
         pending = undefined
       }
+      const stopIfUnused = () => {
+        if (active()) return
+        cancel()
+        if (latest?.pending) {
+          latest = undefined
+          cached = false
+          update({ phase: 'idle' })
+        }
+      }
       const delays = [150, 1500, 5000, 15000]
       const schedule = attempt => {
         const id = ++cycle
         pending = window.setTimeout(async () => {
           pending = undefined
-          if (document.hidden || !mounted.size) return
+          if (document.hidden || !active()) return
           // The resolver already invalidates its generation on Host events.
           const fresh = !hostUpdate
           hostUpdate = false
           const retry = attempt + 1 < delays.length
           // A transport restored before the network can hang rather than reject.
           if (retry) pending = window.setTimeout(() => schedule(attempt + 1), 8000)
-          const ready = await load(undefined, fresh)
+          const ready = await load(undefined, fresh, true)
           if (id !== cycle) return
           cancel()
           if (retry && !ready) schedule(attempt + 1)
+          else armExpiry()
         }, delays[attempt])
       }
       const recover = (fromHost = false) => {
         cancel()
+        window.clearTimeout(expiryTimer)
+        cached = false
         latest = undefined
-        if (document.hidden || !mounted.size) {
+        if (document.hidden || !active()) {
           hostUpdate = false
           return
         }
@@ -853,6 +1034,7 @@ window.__ModuleLoader__.load({
         for (const [target, type] of signals) target.addEventListener(type, wake)
         return () => {
           window.clearInterval(timer)
+          window.clearTimeout(expiryTimer)
           latest = undefined
           cancel()
           for (const [target, type] of signals) target.removeEventListener(type, wake)
@@ -866,16 +1048,37 @@ window.__ModuleLoader__.load({
         },
         listen,
         recover,
+        settings: {
+          getSnapshot: () => settings,
+          subscribe(listener) {
+            settingsListeners.add(listener)
+            return () => {
+              settingsListeners.delete(listener)
+              stopIfUnused()
+            }
+          },
+          setMinutes(next) {
+            if (!TTL_OPTIONS.includes(next)) return false
+            try { window.localStorage.setItem(TTL_KEY, String(next)) }
+            catch (error) { warnFailure('catalog', 'write', 'storage', error); return false }
+            minutes = next
+            update({ minutes })
+            armExpiry()
+            return true
+          },
+        },
+        watch() {
+          openCount++
+          armExpiry()
+          return () => { openCount--; armExpiry() }
+        },
         mount(directory) {
           mounted.set(directory, (mounted.get(directory) ?? 0) + 1)
           return () => {
             const count = mounted.get(directory) - 1
             if (count) mounted.set(directory, count)
             else mounted.delete(directory)
-            if (!mounted.size) {
-              latest = undefined
-              cancel()
-            }
+            stopIfUnused()
           }
         },
         load,
@@ -923,6 +1126,12 @@ window.__ModuleLoader__.load({
       [h('circle', { cx: 11, cy: 11, r: 8, key: 'c' }), h('path', { d: 'm21 21-4.3-4.3', key: 'p' })],
       { className: 't3mp-search-icon' },
     )
+    const CHANGE_ICON_EL = makeIcon([
+      h('rect', { key: 'frame', x: 3, y: 3, width: 18, height: 18, rx: 3 }),
+      h('circle', { key: 'sun', cx: 9, cy: 9, r: 1.5 }),
+      h('path', { key: 'hill', d: 'm21 15-5-5L5 21' }),
+    ])
+    const RESET_ICON_EL = makeIcon(h('path', { d: 'M3 4v6h6 M3.5 10a9 9 0 1 1 2 8' }))
     const CHEVRON_DOWN_PATH = h('path', { d: 'm6 9 6 6 6-6' })
     const CHEVRON_RIGHT_PATH = h('path', { d: 'm9 18 6-6-6-6' })
     const CHEVRON_CLOSED_EL = makeIcon(CHEVRON_DOWN_PATH, { className: 't3mp-chevron' })
@@ -1080,18 +1289,19 @@ window.__ModuleLoader__.load({
       }, content)
     })
 
-    // Keyed by provider: a late decode after changing panes or closing the
-    // picker must not change any provider or return focus to a stale button.
-    const ProviderIconEditor = memo(function ProviderIconEditor({ provider, custom, store, choosing, t }) {
+    // Keyed by provider so a late decode cannot change a different row.
+    function ProviderSettings({ provider, custom, store, brand, t, expanded, onToggle, children }) {
+      const name = provider.name === provider.id ? provider.name : `${provider.name} (${provider.id})`
+      const count = provider.rows.length
+      const countLabel = t(count === 1 ? 'group.oneModel' : 'group.models', { count })
       const changeRef = useRef(null)
       const fileRef = useRef(null)
       const revision = useRef(0)
       const [notice, setNotice] = useState(null)
-      useLayoutEffect(() => () => { revision.current++; choosing.current = false }, [choosing])
+      useLayoutEffect(() => () => { revision.current++ }, [])
       const focusChange = () => { changeRef.current?.focus({ preventScroll: true }) }
       const showError = error => setNotice({ error: true, key: error instanceof IconError ? error.message : 'icon.decode' })
       const onFile = async (event) => {
-        choosing.current = false
         const file = event.currentTarget.files?.[0]
         event.currentTarget.value = '' // Allow choosing the same file after a failure.
         focusChange()
@@ -1105,40 +1315,50 @@ window.__ModuleLoader__.load({
           setNotice({ key: 'icon.saved' })
         } catch (error) { if (revision.current === token) showError(error) }
       }
-      return h('div', { className: 't3mp-icon-editor' },
-        h('div', { className: 't3mp-icon-actions' },
-          h('span', { className: 't3mp-icon-provider', title: provider.name }, provider.name),
+      return h('div', { 'data-t3mp-provider': provider.id },
+        h('div', { className: 't3mp-setting-row' },
+          h('button', {
+            type: 'button', className: 't3mp-provider-toggle', 'aria-expanded': expanded,
+            title: name, 'aria-label': `${name} · ${countLabel}`, disabled: !count, onClick: onToggle,
+          },
+            expanded ? CHEVRON_CLOSED_EL : EFFORT_CHEVRON_EL,
+            h(ProviderGlyph, {
+              className: 't3mp-rail-glyph', providerId: provider.id, name: provider.name,
+              image: custom, builtin: builtinIcon(provider.id, provider.name, brand),
+            }),
+            h('span', { className: 't3mp-grow' }, provider.duplicate ? name : provider.name),
+            h('span', { className: 't3mp-count', title: countLabel }, count),
+          ),
           h('button', {
             ref: changeRef, type: 'button', 'data-t3mp-icon-change': '',
-            'aria-label': t('icon.changeFor', { name: provider.name }), title: t('icon.hint'),
+            'aria-label': t('icon.changeFor', { name }), title: t('icon.hint'),
             onClick: () => {
               focusChange()
-              choosing.current = true
               fileRef.current.click()
             },
-          }, t('icon.change')),
+          }, CHANGE_ICON_EL, h('span', null, t('icon.change'))),
           h('input', {
             ref: fileRef, type: 'file', hidden: true, accept: ICON_ACCEPT, 'data-t3mp-icon-file': '',
             // React's bubbling onCancel is not delegated for file inputs.
-            onChange: onFile, onCancelCapture: () => { choosing.current = false; focusChange() },
+            'aria-label': t('icon.changeFor', { name }), onChange: onFile, onCancelCapture: focusChange,
           }),
           custom ? h('button', {
             type: 'button', 'data-t3mp-icon-reset': '',
-            'aria-label': t('icon.resetFor', { name: provider.name }),
+            'aria-label': t('icon.resetFor', { name }), title: t('icon.reset'),
             onClick: () => {
               revision.current++
               focusChange() // Reset itself disappears on success.
               try { store.set(provider.id, null); setNotice({ key: 'icon.restored' }) }
               catch (error) { showError(error) }
             },
-          }, t('icon.reset')) : null,
+          }, RESET_ICON_EL, h('span', null, t('icon.reset'))) : null,
         ),
         notice ? h('div', {
-          className: notice.error ? 't3mp-icon-feedback t3mp-icon-error' : 't3mp-icon-feedback',
           'data-t3mp-icon-status': '', role: notice.error ? 'alert' : 'status',
         }, t(notice.key)) : null,
+        children,
       )
-    })
+    }
 
     // ------------------------------------------------------------------ store
 
@@ -1147,6 +1367,281 @@ window.__ModuleLoader__.load({
       const subscribe = useCallback(listener => store.subscribe(listener), [store])
       const getSnapshot = useCallback(() => store.getSnapshot(), [store])
       return useSyncExternalStore(subscribe, getSnapshot)
+    }
+
+    function computeRange(scrollTop, layout, vpHeight, padding = LIST_PADDING_Y) {
+      const count = layout.count
+      if (count === 0) return { start: 0, end: 0, visStart: 0, visEnd: 0 }
+      const contentTop = Math.max(0, scrollTop - padding)
+      let visStart
+      let visEnd
+      if (!layout.grouped) {
+        visStart = Math.max(0, Math.floor(contentTop / layout.stride))
+        visEnd = Math.min(count, Math.ceil((contentTop + vpHeight) / layout.stride))
+      } else {
+        visStart = findOffsetIndex(layout.offsets, count, contentTop)
+        visEnd = Math.min(count, findOffsetIndex(layout.offsets, count, contentTop + vpHeight) + 1)
+      }
+      return {
+        start: Math.max(0, visStart - VIRTUAL_OVERSCAN),
+        end: Math.min(count, visEnd + VIRTUAL_OVERSCAN),
+        visStart,
+        visEnd,
+      }
+    }
+
+    const PROVIDERS_PER_PAGE = 8
+    const PREFERENCE_HEIGHT = 40
+    const PREFERENCE_VISIBLE = 6
+    const EFFORT_LABELS = new Set(['low', 'medium', 'high', 'minimal', 'xhigh', 'max', 'none', 'off'])
+
+    // Fixed-height, single-line rows keep the scrollbar independent of which models have overrides.
+    function PreferenceList({ group, favorites, onEdit, t }) {
+      const { rows, names } = group
+      const count = rows.length
+      const [first, setFirst] = useState(0)
+      const maxHeight = PREFERENCE_VISIBLE * PREFERENCE_HEIGHT
+      const top = Math.min(first, Math.max(0, count - PREFERENCE_VISIBLE)) * PREFERENCE_HEIGHT
+      const { start, end } = computeRange(top, { count, stride: PREFERENCE_HEIGHT }, maxHeight, 0)
+      const listRef = useRef(null)
+      const pendingFocus = useRef(null)
+      useLayoutEffect(() => {
+        if (pendingFocus.current === null) return
+        listRef.current.querySelector(pendingFocus.current)?.focus()
+        pendingFocus.current = null
+      }, [first])
+      function navigate(event) {
+        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+        const row = event.target.closest('[aria-posinset]')
+        const current = row ? Number(row.getAttribute('aria-posinset')) - 1 : first
+        let index
+        switch (event.key) {
+          case 'Home': index = 0; break
+          case 'End': index = count - 1; break
+          case 'ArrowUp': index = current - 1; break
+          case 'ArrowDown': index = row ? current + 1 : current; break
+          case 'PageUp': index = current - PREFERENCE_VISIBLE; break
+          case 'PageDown': index = current + PREFERENCE_VISIBLE; break
+          default: return
+        }
+        event.preventDefault()
+        index = Math.max(0, Math.min(count - 1, index))
+        const selector = `[aria-posinset="${index + 1}"] [data-t3mp-favorite]`
+        const target = listRef.current.querySelector(selector)
+        if (target) target.focus()
+        else {
+          // Mount the new window before transferring keyboard focus.
+          pendingFocus.current = selector
+          listRef.current.scrollTop = index * PREFERENCE_HEIGHT
+          setFirst(index)
+        }
+      }
+      const renderRow = ({ id, provider, model, name, favorite, level }, index) => {
+        const route = `${provider} / ${model}`
+        const action = t(favorite ? 'favorite.remove' : 'favorite.add')
+        const label = EFFORT_LABELS.has(level) ? t(`settings.${level}`) : level
+        return h('div', {
+          key: id, className: 't3mp-setting-row', 'data-t3mp-preference': id, style: { height: PREFERENCE_HEIGHT },
+          role: 'listitem', 'aria-setsize': count, 'aria-posinset': start + index + 1,
+        },
+          h('button', {
+            type: 'button', 'data-t3mp-favorite': '', 'aria-pressed': favorite,
+            'aria-label': `${action} · ${route}`, title: action,
+            onClick: event => onEdit(event.currentTarget, favorites.toggle(provider, model)),
+          }, favorite ? ROW_STAR_ON_EL : ROW_STAR_OFF_EL),
+          h('span', { className: 't3mp-grow', title: name === model ? route : `${name} · ${route}` },
+            names.get(name) > 1 && name !== model ? `${name} (${model})` : name),
+          level ? h('span', { className: 't3mp-saved-level', title: t('settings.effort') + label },
+            h('span', null, t('settings.effort')), label) : null,
+          level ? h('button', {
+            type: 'button', 'data-t3mp-clear': '', 'aria-label': t('settings.clearFor', { name: route }),
+            onClick: event => onEdit(event.currentTarget, rememberEffort({ provider, model })),
+          }, t('settings.clear')) : null,
+        )
+      }
+      return h('div', {
+        ref: listRef, className: 't3mp-preference-list scrollable', role: 'list', 'aria-label': group.name,
+        onKeyDown: navigate,
+        tabIndex: count > PREFERENCE_VISIBLE ? 0 : undefined, style: { maxHeight },
+        onScroll: event => setFirst(Math.floor(event.currentTarget.scrollTop / PREFERENCE_HEIGHT)),
+      }, h('div', {
+        className: 't3mp-virtual',
+        style: { paddingTop: start * PREFERENCE_HEIGHT, paddingBottom: (count - end) * PREFERENCE_HEIGHT },
+      }, rows.slice(start, end).map(renderRow)))
+    }
+
+    // Catalog labels win, but entries left behind by offline providers remain editable.
+    function preferenceGroups(groups, saved, efforts, icons) {
+      const providers = new Map()
+      const providerNames = new Map()
+      function ensure(id, rawName) {
+        if (!providers.has(id)) {
+          const name = displayProviderName(rawName) || id
+          const terms = [id, name, rawName].map(normalize)
+          providers.set(id, { id, name, terms, models: new Map(), names: new Map() })
+          providerNames.set(name, (providerNames.get(name) ?? 0) + 1)
+        }
+        return providers.get(id)
+      }
+      function add(group, model, name = model) {
+        if (group.models.has(model)) return
+        const provider = group.id
+        const id = JSON.stringify([provider, model])
+        const favorite = saved.keys.has(`${provider}\u0000${model}`)
+        group.models.set(model, { id, provider, model, name, favorite, level: efforts?.get(id)?.level })
+        group.names.set(name, (group.names.get(name) ?? 0) + 1)
+      }
+      for (const group of groups) {
+        const provider = ensure(group.id, group.name)
+        for (const model of group.models) add(provider, model.id, model.name || model.id)
+      }
+      for (const item of saved.list) add(ensure(item.provider), item.model)
+      if (efforts) for (const item of efforts.values()) add(ensure(item.provider), item.model)
+      for (const id of icons.keys()) ensure(id)
+      return [...providers.values()].map(({ name, models, ...provider }) => ({
+        ...provider, name, duplicate: providerNames.get(name) > 1, rows: [...models.values()],
+      }))
+    }
+
+    function ModelPreferences({ t, groups, favorites, loading, providerIcons, providerBrands }) {
+      const saved = useSnapshot(favorites)
+      const icons = useSnapshot(providerIcons)
+      const brands = useSnapshot(providerBrands)
+      const [query, setQuery] = useState('')
+      const [savedOnly, setSavedOnly] = useState(false)
+      const [expanded, setExpanded] = useState(() => new Set())
+      const [foldedMatches, setFoldedMatches] = useState(() => new Set())
+      const [page, setPage] = useState(0)
+      const [matchPage, setMatchPage] = useState(0)
+      const savedOnlyRef = useRef(null)
+      const editedRow = useRef(null)
+      const [efforts, setEfforts] = useState(readEfforts)
+      const [error, setError] = useState(false)
+      useEffect(() => {
+        const refresh = () => setEfforts(readEfforts())
+        const storage = event => { if (event.key === null || event.key.startsWith(EFFORT_PREFIX)) refresh() }
+        effortListeners.add(refresh)
+        window.addEventListener('storage', storage)
+        return () => { effortListeners.delete(refresh); window.removeEventListener('storage', storage) }
+      }, [])
+      // Clearing an override can remove the button, its row or the entire provider.
+      function onEdit(button, ok) {
+        editedRow.current = ok && document.activeElement === button ? button.closest('[data-t3mp-preference]') : null
+        setError(!ok)
+      }
+      useLayoutEffect(() => {
+        const row = editedRow.current
+        editedRow.current = null
+        if (!row || document.activeElement !== document.body) return
+        const target = row.isConnected ? row.querySelector('[data-t3mp-favorite]') : savedOnlyRef.current
+        target?.focus()
+      }, [saved, efforts])
+      const providers = useMemo(() => preferenceGroups(groups, saved, efforts, icons), [groups, saved, efforts, icons])
+      const needle = normalize(query)
+      const filtering = Boolean(needle || savedOnly)
+      const filtered = useMemo(() => {
+        if (!filtering) return providers
+        return providers.flatMap(provider => {
+          const match = !needle || provider.terms.some(term => term.includes(needle))
+          const rows = provider.rows.filter(({ model, name, favorite, level }) =>
+            (!savedOnly || favorite || level) && (match || normalize(name).includes(needle) || normalize(model).includes(needle)))
+          if (!rows.length && (savedOnly || !match)) return []
+          return [{ ...provider, rows }]
+        })
+      }, [providers, filtering, savedOnly, needle])
+      function resetMatches() {
+        setFoldedMatches(new Set())
+        setMatchPage(0)
+      }
+      function toggle(id) {
+        const update = filtering ? setFoldedMatches : setExpanded
+        update(previous => {
+          const next = new Set(previous)
+          if (next.has(id)) next.delete(id)
+          else next.add(id)
+          return next
+        })
+      }
+
+      const pages = Math.ceil(filtered.length / PROVIDERS_PER_PAGE)
+      const current = Math.min(filtering ? matchPage : page, Math.max(0, pages - 1))
+      const goTo = filtering ? setMatchPage : setPage
+      const offset = current * PROVIDERS_PER_PAGE
+      const visible = filtered.slice(offset, offset + PROVIDERS_PER_PAGE)
+      const emptyKey = needle ? 'empty.models' : savedOnly ? 'settings.noSaved' : loading ? 'status.loading' : 'empty.setup'
+      return h('section', null,
+        h('h3', null, t('settings.models')),
+        h('div', { className: 't3mp-setting-row' },
+          h('input', {
+            className: 't3mp-grow', type: 'search', value: query,
+            placeholder: t('settings.search'), 'aria-label': t('settings.search'),
+            onChange: event => { setQuery(event.target.value); resetMatches() },
+            onKeyDown: event => {
+              if (event.key !== 'Escape' || !query || event.nativeEvent.isComposing) return
+              event.preventDefault()
+              event.stopPropagation()
+              setQuery('')
+              resetMatches()
+            },
+          }),
+          h('label', null, h('input', {
+            ref: savedOnlyRef, type: 'checkbox', 'data-t3mp-saved-only': '', checked: savedOnly,
+            onChange: event => { setSavedOnly(event.target.checked); resetMatches() },
+          }), t('settings.saved')),
+        ),
+        error || !efforts ? h('div', { role: 'alert' }, t(error ? 'settings.storage' : 'settings.read')) : null,
+        pages > 1 ? h('div', { className: 't3mp-setting-row t3mp-pages' },
+          h('button', {
+            type: 'button', 'data-t3mp-prev': '', disabled: current === 0, onClick: () => goTo(current - 1),
+          }, t('settings.previous')),
+          h('span', { 'aria-live': 'polite' }, `${current + 1} / ${pages}`),
+          h('button', {
+            type: 'button', 'data-t3mp-next': '', disabled: current === pages - 1, onClick: () => goTo(current + 1),
+          }, t('settings.next')),
+        ) : null,
+        visible.length ? visible.map(provider => {
+          const open = provider.rows.length > 0 && (filtering ? !foldedMatches.has(provider.id) : expanded.has(provider.id))
+          return h(ProviderSettings, {
+            key: provider.id, provider, store: providerIcons, custom: icons.get(provider.id),
+            brand: brands.get(provider.id), t, expanded: open,
+            onToggle: () => toggle(provider.id),
+          }, open ? h(PreferenceList, {
+            key: `${savedOnly}:${needle}`, group: provider, favorites, onEdit, t,
+          }) : null)
+        }) : h('p', null, t(emptyKey)),
+      )
+    }
+
+    function Preferences({ t, routable, providerIcons, providerBrands, favorites }) {
+      const { minutes, phase, groups } = useSnapshot(routable.settings)
+      const [storageError, setStorageError] = useState(false)
+      const [manual, setManual] = useState(false)
+      useEffect(() => { void routable.load() }, [routable])
+      const loading = phase === 'loading'
+      const problem = storageError ? 'storage' : phase === 'failed' || phase === 'busy' ? phase : null
+      return h('div', { className: 't3mp-settings' },
+        h('section', null,
+          h('h3', null, t('settings.catalog')),
+          h('div', { className: 't3mp-setting-row' },
+            h('span', { className: 't3mp-grow' }, t('settings.ttl')),
+            h('select', {
+              'data-t3mp-ttl': '', 'aria-label': t('settings.ttl'), value: minutes,
+              onChange: event => {
+                setManual(false)
+                setStorageError(!routable.settings.setMinutes(Number(event.target.value)))
+              },
+            }, TTL_OPTIONS.map(count => h('option', { key: count, value: count },
+              t(count === 1 ? 'settings.minute' : 'settings.minutes', { count })))),
+            h('button', {
+              type: 'button', 'data-t3mp-refresh': '', disabled: loading,
+              onClick: () => { setManual(true); setStorageError(false); void routable.load(undefined, true) },
+            }, t(loading ? 'settings.refreshing' : 'settings.refresh')),
+          ),
+          problem ? h('div', { role: 'alert' }, t(`settings.${problem}`))
+            : manual && phase === 'ready' ? h('div', { role: 'status' }, t('settings.updated')) : null,
+        ),
+        h(ModelPreferences, { groups, t, loading, favorites, providerIcons, providerBrands }),
+      )
     }
 
     // -------------------------------------------------------- catalog helpers
@@ -1397,7 +1892,7 @@ window.__ModuleLoader__.load({
     function ModelPickerPanel({
       initialPane, state, currentEntry, reasoning, effortLabel, effortContext,
       favorites, providerIcons, providerBrands, routable,
-      triggerRef, panelRef, choosingIcon, lastActionRef,
+      triggerRef, panelRef, lastActionRef,
       reload, close, chooseModel, chooseEffort, t,
     }) {
       const iconMap = useSnapshot(providerIcons)
@@ -1560,7 +2055,7 @@ window.__ModuleLoader__.load({
 
       const showEffortRow = reasoning !== undefined && !effortPane
       const visibleCount = effortPane ? effortChoices.length : listed.rows.length
-      const busy = state.status === 'selecting'
+      const busy = state.status === 'selecting' || Boolean(state.pending)
       const initialLoading = !effortPane && state.status === 'loading' && groups.length === 0
 
       // Only virtualize large lists when real browser layout exists (never in jsdom).
@@ -1619,26 +2114,7 @@ window.__ModuleLoader__.load({
         }
       }, [listed, metrics.headHeight, metrics.rowHeight, shouldVirtualize])
 
-      const computeRange = useCallback((scrollTop, layout, vpHeight) => {
-        const count = layout.count
-        if (count === 0) return { start: 0, end: 0, visStart: 0, visEnd: 0 }
-        const contentTop = Math.max(0, scrollTop - LIST_PADDING_Y)
-        let visStart
-        let visEnd
-        if (!layout.grouped) {
-          visStart = Math.max(0, Math.floor(contentTop / layout.stride))
-          visEnd = Math.min(count, Math.ceil((contentTop + vpHeight) / layout.stride))
-        } else {
-          visStart = findOffsetIndex(layout.offsets, count, contentTop)
-          visEnd = Math.min(count, findOffsetIndex(layout.offsets, count, contentTop + vpHeight) + 1)
-        }
-        return {
-          start: Math.max(0, visStart - VIRTUAL_OVERSCAN),
-          end: Math.min(count, visEnd + VIRTUAL_OVERSCAN),
-          visStart,
-          visEnd,
-        }
-      }, [])
+
 
       const syncVirtualRange = useCallback((scrollTop, vpHeight, forceIncludeFlatIndex = -1, forceSync = false) => {
         if (virtualLayout === null) return
@@ -1660,7 +2136,7 @@ window.__ModuleLoader__.load({
         if (start !== cur.start || end !== cur.end) {
           setVirtualRange({ start, end })
         }
-      }, [computeRange, virtualLayout])
+      }, [virtualLayout])
 
       const effectiveHighlight = useCallback(() => {
         const active = activeRowRef.current
@@ -2325,10 +2801,6 @@ window.__ModuleLoader__.load({
         EFFORT_CHEVRON_EL,
       ) : false), [current, effortContext, effortLabel, openEffortPane, pane, preventMouseDown, showEffortRow, t])
 
-      const iconProvider = !searching && !effortPane && pane !== FAVORITES_PANE
-        ? catalogIndex.providerMetaById.get(pane) ?? null
-        : null
-
       return h('div', {
         ref: panelRef,
         className: compact ? 't3mp-panel t3mp-compact' : 't3mp-panel',
@@ -2340,14 +2812,6 @@ window.__ModuleLoader__.load({
         compact ? null : rail,
         h('div', { className: rail === null ? 't3mp-main t3mp-main-full' : 't3mp-main' },
           compact ? null : header,
-          iconProvider ? h(ProviderIconEditor, {
-            key: iconProvider.id,
-            provider: iconProvider,
-            custom: iconMap.has(iconProvider.id),
-            store: providerIcons,
-            choosing: choosingIcon,
-            t,
-          }) : null,
           compact ? null : statusNodes,
           h('div', {
             ref: listRef,
@@ -2402,13 +2866,13 @@ window.__ModuleLoader__.load({
       )
 
       const [open, setOpen] = useState(false)
+      useEffect(() => open ? routable.watch() : undefined, [open, routable])
       const [initialPane, setInitialPane] = useState(FAVORITES_PANE)
       const [toast, setToast] = useState(null)
 
       const rootRef = useRef(null)
       const triggerRef = useRef(null)
       const panelRef = useRef(null)
-      const choosingIcon = useRef(false)
       const toastSeq = useRef(0)
       const lastActionRef = useRef('load')
 
@@ -2558,8 +3022,6 @@ window.__ModuleLoader__.load({
 
       const onRootBlur = useCallback((event) => {
         if (!chordRef.current.open) return
-        // The native file dialog may temporarily take focus outside the page.
-        if (event.relatedTarget === null && choosingIcon.current) return
         if (event.relatedTarget instanceof Node && (
           rootRef.current?.contains(event.relatedTarget) === true
           || panelRef.current?.contains(event.relatedTarget) === true
@@ -2618,7 +3080,6 @@ window.__ModuleLoader__.load({
             routable,
             triggerRef,
             panelRef,
-            choosingIcon,
             lastActionRef,
             reload,
             close,
@@ -2732,17 +3193,64 @@ window.__ModuleLoader__.load({
 }
 .t3mp-search-input::placeholder { color: var(--dsw-alias-label-caption); }
 
-.t3mp-icon-editor { flex: 0 0 auto; padding: 4px 10px 0; font-size: 12px; }
-.t3mp-icon-actions { display: flex; align-items: center; gap: 6px; }
-.t3mp-icon-provider { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--dsw-alias-label-secondary); }
-.t3mp-icon-actions button {
-  flex: 0 0 auto; border: 0; border-radius: 4px; background: transparent; color: var(--dsw-alias-link);
-  font: inherit; padding: 3px 4px; cursor: pointer;
+/* Plugin details supplies the column and the theme; keep the controls fluid. */
+.t3mp-settings {
+  container: t3mp-settings / inline-size; display: grid; width: 100%; min-width: 0; gap: 22px;
+  grid-template-columns: minmax(0, 1fr); font-size: 14px; line-height: 1.45; color: var(--dsw-alias-label-primary);
 }
-.t3mp-icon-actions button:hover { background: var(--dsw-alias-interactive-bg-hover); }
-.t3mp-icon-actions button:focus-visible { outline: 2px solid var(--dsw-alias-border-l3); }
-.t3mp-icon-feedback { padding: 2px 0; color: var(--dsw-alias-label-secondary); }
-.t3mp-icon-error { color: var(--dsw-alias-state-error-primary); }
+.t3mp-settings h3 { font-size: 15px; font-weight: 600; margin: 0 0 8px; }
+.t3mp-settings section + section { padding-top: 4px; }
+.t3mp-settings :is(p, [role=status], [role=alert]) {
+  display: block; color: var(--dsw-alias-label-secondary); font-size: 13px; margin: 3px 0;
+}
+.t3mp-settings [role=alert] { color: var(--dsw-alias-state-error-primary); }
+.t3mp-setting-row { display: flex; align-items: center; gap: 10px; padding: 6px 0; overflow-wrap: anywhere; }
+.t3mp-settings .t3mp-grow { flex: 1; min-width: 0; }
+.t3mp-settings :is(select, button), .t3mp-settings input[type=search] {
+  box-sizing: border-box; border: 1px solid var(--dsw-alias-border-l2); border-radius: 8px;
+  padding: 0 10px; min-height: 32px; background: var(--dsw-alias-bg-base); color: inherit; font: inherit;
+}
+.t3mp-settings :is(select, button) { cursor: pointer; flex: none; }
+.t3mp-settings button:not(:disabled):hover { background: var(--dsw-alias-interactive-bg-hover); }
+.t3mp-settings button:disabled { opacity: .55; cursor: default; }
+.t3mp-settings :focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: 1px; }
+.t3mp-settings label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.t3mp-settings input[type=checkbox] { accent-color: var(--dsw-alias-brand-primary); margin: 0; }
+.t3mp-settings :is([data-t3mp-icon-change], [data-t3mp-icon-reset]) svg { display: none; }
+.t3mp-pages { justify-content: flex-end; font-variant-numeric: tabular-nums; }
+.t3mp-settings .t3mp-provider-toggle {
+  display: flex; align-items: center; flex: 1; min-width: 0; gap: 8px; padding: 0 6px 0 0;
+  text-align: left; border: 0; background: transparent;
+}
+.t3mp-settings [data-t3mp-provider] .t3mp-grow, .t3mp-saved-level {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.t3mp-count, .t3mp-saved-level, .t3mp-pages { color: var(--dsw-alias-label-secondary); font-size: 13px; }
+.t3mp-count { flex: none; font-variant-numeric: tabular-nums; }
+.t3mp-saved-level { max-width: 42%; }
+.t3mp-preference-list { overflow-y: auto; overflow-anchor: none; padding-inline: 20px 6px; }
+.t3mp-settings [data-t3mp-preference] { box-sizing: border-box; padding: 0; }
+.t3mp-settings .t3mp-preference-list [data-t3mp-favorite] {
+  padding: 0; display: grid; place-items: center; width: 32px; border: 0; background: transparent;
+  color: var(--dsw-alias-label-secondary);
+}
+.t3mp-settings .t3mp-preference-list [aria-pressed=true] { color: #eab308; }
+@container t3mp-settings (max-width: 420px) {
+  .t3mp-setting-row { gap: 6px; }
+  .t3mp-settings section > .t3mp-setting-row { flex-wrap: wrap; }
+  .t3mp-settings section > .t3mp-setting-row .t3mp-grow { flex-basis: 100px; }
+  .t3mp-settings :is(select, button) { font-size: 13px; padding-inline: 6px; }
+  .t3mp-settings .t3mp-provider-toggle { gap: 4px; padding: 0; }
+  .t3mp-preference-list { padding-inline: 3px 6px; }
+  .t3mp-saved-level { max-width: 30%; }
+  .t3mp-saved-level > span { display: none; }
+}
+@container t3mp-settings (max-width: 360px) {
+  .t3mp-settings section > .t3mp-setting-row .t3mp-grow { flex-basis: 100%; }
+  .t3mp-settings :is([data-t3mp-icon-change], [data-t3mp-icon-reset]) { display: grid; place-items: center; width: 32px; }
+  .t3mp-settings :is([data-t3mp-icon-change], [data-t3mp-icon-reset]) svg { display: block; }
+  .t3mp-settings :is([data-t3mp-icon-change], [data-t3mp-icon-reset]) span { display: none; }
+}
 [data-t3mp-glyph] > img { width: 100%; height: 100%; object-fit: contain; border-radius: inherit; }
 
 .t3mp-list {
@@ -2897,6 +3405,13 @@ body[data-ds-dark-theme] [data-t3mp-icon-theme="light"] { display: none; }
         providerBrands.load()
         return providerBrands.dispose
       }, 't3-model-picker: provider icon hints')
+
+      function Settings({ t, view }) {
+        return view === 'page' ? h(Preferences, { t, routable, providerIcons, providerBrands, favorites }) : null
+      }
+      ctx.slots.inject('plugins.bundle.config', () => ctx.slots.register({
+        name: 'plugins.bundle.config', key: '@wuzicangjie/dsh-t3-model-picker', locale: NS,
+      }, Settings))
 
       const onCatalogChange = () => routable.recover(true)
       const refresh = () => {

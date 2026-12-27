@@ -100,7 +100,7 @@ const GROUPS = [
 const CURRENT = { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'medium' }
 
 /** Boot a page, load the real client half, and hand back what a check needs. */
-export async function boot({ platform = 'Linux', locale = 'en', directoryFor, storage = [], fetch, modelCatalog, models } = {}) {
+export async function boot({ platform = 'Linux', locale = 'en', directoryFor, storage = [], fetch, modelCatalog, models, resolver } = {}) {
   const dom = new JSDOM('<!doctype html><html><body></body></html>', {
     url: 'http://localhost/',
     pretendToBeVisual: true,
@@ -133,12 +133,12 @@ export async function boot({ platform = 'Linux', locale = 'en', directoryFor, st
   const { act } = React
   const h = React.createElement
 
-  let dictionary = null
+  let dictionaries, settings
   const disposers = []
   const directory = createDirectory()
   const resolveDirectory = directoryFor ?? (() => directory)
   const groups = resolveDirectory('session-1').store.getSnapshot().groups
-  const catalog = { ok: true, value: { routableProviders: groups.map(group => group.id) } }
+  const catalog = { ok: true, value: { groups, failures: [], routableProviders: groups.map(group => group.id) } }
   let seat = null
   const handlers = new Map()
   const on = (type, fn) => {
@@ -148,17 +148,18 @@ export async function boot({ platform = 'Linux', locale = 'en', directoryFor, st
   const ctx = {
     effect(fn) { disposers.push(fn()) },
     on,
-    locale: { register(_ns, dicts) { dictionary = dicts[locale] } },
+    locale: { register(_ns, dicts) { dictionaries = dicts } },
     get(name) { return name === 'remote.models' ? models : undefined },
     remote: { $on: on, session: { modelCatalog: modelCatalog ?? (() => Promise.resolve(catalog)) } },
     slots: {
       inject(_name, loadSeat) { return loadSeat() },
       register(options, component) {
-        seat = { component, inject: options.inject }
+        if (options.name === 'plugins.bundle.config') settings = { component, options }
+        else if (options.name === 'conversation.input.model') seat = { component, inject: options.inject }
         return () => {}
       },
     },
-    modelDirectories: { directoryFor: resolveDirectory },
+    modelDirectories: { directoryFor: resolveDirectory, ...resolver },
     sessions: { subagentAddress: () => undefined },
   }
 
@@ -171,7 +172,7 @@ export async function boot({ platform = 'Linux', locale = 'en', directoryFor, st
   const loadModule = Object.assign(name => require(name), { asset: reference => reference })
   definition.factory(loadModule).apply(ctx)
 
-  const t = (key, params) => String(dictionary[key] ?? key).replace(
+  const t = (key, params) => String(dictionaries[locale][key] ?? key).replace(
     /\{(\w+)\}/gu,
     (_, name) => String(params?.[name] ?? ''),
   )
@@ -180,7 +181,9 @@ export async function boot({ platform = 'Linux', locale = 'en', directoryFor, st
   window.document.body.appendChild(container)
   const root = ReactDOM.createRoot(container)
 
+  let seats = 0, view
   const render = async (count, overrides = {}) => {
+    seats = count
     await act(async () => {
       root.render(h(
         'div',
@@ -189,6 +192,7 @@ export async function boot({ platform = 'Linux', locale = 'en', directoryFor, st
           seat.component,
           { ...seat.inject(`session-${index + 1}`), t, key: `seat-${index}`, ...overrides },
         )),
+        view && settings ? h(settings.component, { ...settings.options.inject?.(), t, view, key: 'settings' }) : null,
       ))
     })
   }
@@ -204,6 +208,12 @@ export async function boot({ platform = 'Linux', locale = 'en', directoryFor, st
 
   return {
     window, act, render, press, click, t,
+    settingsKey: settings?.options.key,
+    settings: async (next = 'page', language = locale) => {
+      view = next
+      locale = language
+      await render(seats)
+    },
     emit: type => act(async () => { handlers.get(type)?.() }),
     panels: () => window.document.querySelectorAll('.t3mp-panel').length,
     triggers: () => window.document.querySelectorAll('.t3mp-trigger'),
