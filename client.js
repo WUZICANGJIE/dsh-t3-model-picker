@@ -185,6 +185,8 @@ window.__ModuleLoader__.load({
       'action.retry': 'Retry',
       'effort.row': 'Effort',
       'effort.title': 'Reasoning effort',
+      'effort.fixed': 'Not adjustable for this model',
+      'effort.fixedShort': 'Not adjustable',
       'effort.forModel': 'Effort · {model}',
       'effort.notSaved': 'Effort applied, but this browser could not remember it.',
       'effort.providerDefault': 'Default',
@@ -261,6 +263,8 @@ window.__ModuleLoader__.load({
       'action.retry': '重试',
       'effort.row': '推理等级',
       'effort.title': '推理等级',
+      'effort.fixed': '此模型不支持调整',
+      'effort.fixedShort': '不支持调整',
       'effort.forModel': '推理等级 · {model}',
       'effort.notSaved': '推理等级已应用，但未能保存在此浏览器中。',
       'effort.providerDefault': '默认',
@@ -1988,9 +1992,9 @@ window.__ModuleLoader__.load({
      * zero search/index/DOM/listener overhead.
      */
     function ModelPickerPanel({
-      initialPane, state, currentEntry, reasoning, effortLabel, effortContext,
+      initialPane, state, busy, currentEntry, reasoning, effortLabel, effortContext,
       favorites, providerIcons, providerBrands, routable,
-      triggerRef, panelRef, lastActionRef,
+      triggerRef, panelRef, searchRef, lastActionRef,
       reload, close, chooseModel, chooseEffort, t,
     }) {
       const iconMap = useSnapshot(providerIcons)
@@ -2015,7 +2019,6 @@ window.__ModuleLoader__.load({
         end: Math.ceil(DEFAULT_VIEWPORT_HEIGHT / (DEFAULT_ROW_HEIGHT + ROW_GAP)) + VIRTUAL_OVERSCAN,
       }))
 
-      const searchRef = useRef(null)
       const railRef = useRef(null)
       const listRef = useRef(null)
       const effortListRef = useRef(null)
@@ -2057,9 +2060,11 @@ window.__ModuleLoader__.load({
       const searching = normalizedQuery.length > 0
       const hasEfforts = reasoning?.efforts.length > 0
       const effortPane = submenu && !wide && hasEfforts
-      const effortColumn = wide && hasEfforts
-      const showEffortRow = !wide && hasEfforts && !effortPane
-      const inEfforts = effortColumn && focusedEffort !== null
+      // Reserve the same space across model changes, even without selectable levels.
+      const showEffortSlot = !compact && currentEntry !== null
+      const effortColumn = wide && showEffortSlot
+      const showEffortRow = !wide && showEffortSlot && !effortPane
+      const inEfforts = effortColumn && hasEfforts && focusedEffort !== null
 
       /** The rows the results column shows, plus whether they carry provider headings. */
       const listed = useMemo(() => {
@@ -2163,7 +2168,6 @@ window.__ModuleLoader__.load({
       }, [hasEfforts, reasoning, t])
 
       const visibleCount = effortPane ? effortChoices.length : listed.rows.length
-      const busy = state.status === 'selecting' || Boolean(state.pending)
       const initialLoading = !effortPane && state.status === 'loading' && groups.length === 0
 
       // A catalog refresh can remove the focused option without emitting blur.
@@ -2341,7 +2345,7 @@ window.__ModuleLoader__.load({
         shortcut?.preventDefault()
         shortcut?.stopPropagation()
         if (effortPane || sideJump) chooseEffort(effortChoices[index].effort)
-        else chooseModel(listed.rows[index])
+        else chooseModel(listed.rows[index], shortcut !== undefined)
       }
 
       // Keep latest values in a ref so window listeners never churn while typing.
@@ -2366,6 +2370,10 @@ window.__ModuleLoader__.load({
           // Anchor the original two columns; only shift left if the extension hits the edge.
           let left = rect.right - (effortColumn ? PANEL_WIDTH : width)
           let top = rect.top - 8 - height
+          // Changing the trigger label can shift its baseline by a fraction of a pixel.
+          // Stabilize the anchor before clamping so viewport bounds still win.
+          if (Math.abs(left - lastLeft) < 1) left = lastLeft
+          if (Math.abs(top - lastTop) < 1) top = lastTop
           left = Math.min(Math.max(left, PANEL_MARGIN), window.innerWidth - width - PANEL_MARGIN)
           top = Math.min(Math.max(top, PANEL_MARGIN), window.innerHeight - height - PANEL_MARGIN)
           if (left !== lastLeft || top !== lastTop) {
@@ -2993,19 +3001,30 @@ window.__ModuleLoader__.load({
       }, [backToModels, catalogIndex, compact, current?.provider, effortPane, favSnap, preventMouseDown,
         reload, routableSet, showLoadError, state.error, state.failures, state.status, t])
 
-      const effortRow = useMemo(() => (showEffortRow ? h(Button, {
-        size: 'sm',
-        className: 't3mp-effort-row',
-        title: effortContext,
-        disabled: current === null,
-        onMouseDown: preventMouseDown,
-        onClick: openEffortPane,
-      },
-        h('span', { className: 't3mp-effort-label' },
-          typeof pane === 'string' && pane !== current?.provider ? effortContext : t('effort.row')),
-        h('span', { className: 't3mp-effort-value' }, effortLabel ?? ''),
-        EFFORT_CHEVRON_EL,
-      ) : false), [current, effortContext, effortLabel, openEffortPane, pane, preventMouseDown, showEffortRow, t])
+      // A refresh may replace the narrow button with static text while it owns focus.
+      const effortButtonRef = useCallback(button => () => {
+        if (document.activeElement === button) searchRef.current?.focus({ preventScroll: true })
+      }, [searchRef])
+
+      const effortRow = useMemo(() => {
+        if (!showEffortRow) return null
+        if (!hasEfforts) return h('div', { className: 't3mp-effort-row t3mp-effort-static', role: 'status' },
+          t('effort.row'), ' · ', t('effort.fixedShort'))
+        return h(Button, {
+          size: 'sm',
+          ref: effortButtonRef,
+          className: 't3mp-effort-row',
+          title: effortContext,
+          disabled: busy || current === null,
+          onMouseDown: preventMouseDown,
+          onClick: openEffortPane,
+        },
+          h('span', { className: 't3mp-effort-label' },
+            typeof pane === 'string' && pane !== current?.provider ? effortContext : t('effort.row')),
+          h('span', { className: 't3mp-effort-value' }, effortLabel ?? ''),
+          EFFORT_CHEVRON_EL,
+        )
+      }, [busy, current, effortButtonRef, effortContext, effortLabel, hasEfforts, openEffortPane, pane, preventMouseDown, showEffortRow, t])
 
       return h(MenuSurface, {
         ref: panelRef,
@@ -3040,13 +3059,13 @@ window.__ModuleLoader__.load({
         ),
         effortColumn ? h('div', { className: 't3mp-effort-column' },
           h('div', { className: 't3mp-effort-title' }, t('effort.title')),
-          h('div', {
+          hasEfforts ? h('div', {
             ref: effortListRef,
             className: 't3mp-list scrollable', role: 'menu', 'aria-label': effortContext,
             onFocus: event => setFocusedEffort(effortChoices[event.target.dataset.t3mpIndex]?.key ?? null),
             onBlur: () => setFocusedEffort(null),
             onMouseDown: onListMouseDown,
-          }, effortRows),
+          }, effortRows) : h('div', { className: 't3mp-effort-static', role: 'status' }, t('effort.fixed')),
         ) : null,
       )
     }
@@ -3086,11 +3105,13 @@ window.__ModuleLoader__.load({
       const [open, setOpen] = useState(false)
       useEffect(() => open ? routable.watch() : undefined, [open, routable])
       const [initialPane, setInitialPane] = useState(FAVORITES_PANE)
+      const [submitting, setSubmitting] = useState(false)
       const [toast, setToast] = useState(null)
 
       const rootRef = useRef(null)
       const triggerRef = useRef(null)
       const panelRef = useRef(null)
+      const searchRef = useRef(null)
       const toastSeq = useRef(0)
       const lastActionRef = useRef('load')
 
@@ -3154,17 +3175,21 @@ window.__ModuleLoader__.load({
         else show()
       }, [close, open, show])
 
-      const submit = useCallback(async (selection, onAccepted) => {
+      const submit = useCallback(async (selection, { keepOpen, onAccepted }) => {
         const purpose = onAccepted ? 'effort' : 'models'
+        const panel = panelRef.current
         lastActionRef.current = 'select'
-        triggerRef.current?.focus()
+        // A focused button can lose focus (and dismiss the panel) when select disables it.
+        searchRef.current?.focus({ preventScroll: true })
+        setSubmitting(true)
         let text
         try {
           const result = await select(selection)
           if (result === undefined) return
           if (result.ok) {
             onAccepted?.(selection)
-            close(true)
+            // A late acceptance still saves the preference, but owns only the original dialog.
+            if (!keepOpen && panel === panelRef.current && panel?.contains(document.activeElement)) close(true)
             return
           }
           const busy = result.error.code === 'session/writer-held'
@@ -3175,13 +3200,16 @@ window.__ModuleLoader__.load({
         } catch (error) {
           warnFailure(purpose, 'select', 'failed', error)
           text = t('error.action', { message: error?.message ?? String(error) })
+        } finally {
+          setSubmitting(false)
         }
         setToast({ seq: ++toastSeq.current, text })
       }, [close, select, t])
 
-      const chooseModel = useCallback((row) => {
+      const chooseModel = useCallback((row, quickSwitch) => {
+        const keepOpen = !quickSwitch
         if (current !== null && current.provider === row.provider && current.model === row.model.id) {
-          close(true)
+          if (!keepOpen) close(true)
           return
         }
         const effort = effortForSwitch(row.provider, row.model)
@@ -3189,7 +3217,7 @@ window.__ModuleLoader__.load({
           provider: row.provider,
           model: row.model.id,
           ...effort === undefined ? {} : { reasoningEffort: effort },
-        })
+        }, { keepOpen })
       }, [close, current, submit])
 
       const saveAcceptedEffort = useCallback(selection => {
@@ -3211,7 +3239,7 @@ window.__ModuleLoader__.load({
           close(true)
           return
         }
-        void submit(selection, saveAcceptedEffort)
+        void submit(selection, { onAccepted: saveAcceptedEffort })
       }, [close, current, saveAcceptedEffort, submit])
 
       // Outside press closes the card.
@@ -3289,6 +3317,7 @@ window.__ModuleLoader__.load({
           h(ModelPickerPanel, {
             initialPane,
             state,
+            busy: submitting || state.status === 'selecting' || Boolean(state.pending),
             currentEntry,
             reasoning,
             effortLabel,
@@ -3299,6 +3328,7 @@ window.__ModuleLoader__.load({
             routable,
             triggerRef,
             panelRef,
+            searchRef,
             lastActionRef,
             reload,
             close,
@@ -3329,7 +3359,8 @@ window.__ModuleLoader__.load({
 .t3mp-root { position: relative; min-width: 0; }
 
 .t3mp-root .t3mp-trigger {
-  min-width: 0; max-width: 220px; max-width: min(360px, 45cqw); padding: 0 4px 0 8px;
+  /* Keep image and initials glyphs out of the composer’s inline baseline. */
+  display: flex; min-width: 0; max-width: 220px; max-width: min(360px, 45cqw); padding: 0 4px 0 8px;
   border-radius: 24px; color: var(--dsw-alias-label-secondary); font-size: 13px; font-weight: 500;
 }
 .t3mp-trigger:focus-visible { box-shadow: 0 0 0 2px var(--dsw-alias-border-l3); }
@@ -3537,6 +3568,9 @@ window.__ModuleLoader__.load({
   display: flex; align-items: center; flex: 0 0 34px; margin: 8px 16px 0;
   font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-secondary);
 }
+.t3mp-effort-static { color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 18px; }
+.t3mp-effort-column .t3mp-effort-static { padding: 16px; overflow-y: auto; }
+.t3mp-effort-row.t3mp-effort-static { box-sizing: border-box; display: flex; align-items: center; }
 .t3mp-effort-column .t3mp-list { padding-inline: 8px; scrollbar-gutter: auto; }
 .t3mp-effort-column .t3mp-row { padding-inline: 8px; gap: 4px; }
 .t3mp-effort-column .t3mp-row-name {

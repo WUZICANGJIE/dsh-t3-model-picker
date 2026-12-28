@@ -145,10 +145,212 @@ test('desktop opens one dialog with the current model’s effort choices beside 
   assert.ok(ui.doc.activeElement === ui.triggers()[0])
   await ui.expectSwitch(PLAIN, undefined)
   await ui.open()
-  assert.ok(!ui.doc.querySelector('.t3mp-effort-column, .t3mp-effort-row'))
-  assert.equal(ui.window.getComputedStyle(ui.doc.querySelector('.t3mp-panel')).width, '360px')
+  assert.equal(ui.doc.querySelector('.t3mp-effort-column [role=status]')?.textContent, 'Not adjustable for this model')
+  assert.ok(!ui.doc.querySelector('.t3mp-effort-column button, .t3mp-effort-column [role=menu], button.t3mp-effort-row'))
+  assert.equal(ui.window.getComputedStyle(ui.doc.querySelector('.t3mp-panel')).width, '512px')
   await ui.expectSwitch(A, 'high')
 })
+
+test('clicking a searched model keeps the same dialog, query and scroll for its remembered effort', async t => {
+  const h = host(B)
+  const ui = await mount(t, sessions(h))
+  await ui.effort('High')
+  await ui.expectSwitch(A, undefined)
+  await ui.open()
+  await searchFor(ui, 'twin')
+  const list = ui.doc.querySelector('.t3mp-main .t3mp-list')
+  const search = ui.search()
+  list.scrollTop = 48
+  const other = list.querySelector('[data-t3mp-index="2"]')
+  await ui.click(other)
+  assert.deepEqual(h.calls, [{ ...B, reasoningEffort: 'high' }, A, { ...B, reasoningEffort: 'high' }])
+  assert.ok(list.isConnected && ui.expanded() === 1, 'model switch does not dismiss or remount the picker')
+  assert.ok(ui.doc.activeElement === search)
+  assert.equal(search.value, 'twin')
+  assert.equal(list.scrollTop, 48)
+  assert.equal(other.getAttribute('aria-checked'), 'true')
+  const checked = ui.doc.querySelector('.t3mp-effort-column [aria-checked=true]')
+  assert.equal(checked.querySelector('.t3mp-row-name').textContent, 'High')
+  await ui.click(checked)
+  assert.equal(ui.panels(), 0, 'even the checked effort confirms the choice')
+  assert.equal(h.calls.length, 3)
+})
+
+test('model selection stays open on adjustable and plain models, including repeat clicks', async t => {
+  const h = host(A)
+  const ui = await mount(t, sessions(h))
+  await ui.open()
+  await searchFor(ui, 'auto')
+  await ui.press({ key: 'Enter' }, ui.search())
+  assert.equal(ui.panels(), 1)
+  assert.equal(ui.doc.querySelector('.t3mp-effort-column [aria-checked=true] .t3mp-row-name').textContent, 'Default')
+  await ui.click(ui.doc.querySelector('.t3mp-model-row button'))
+  assert.equal(ui.panels(), 1, 'current adjustable model stays open')
+  assert.deepEqual(h.calls, [AUTO])
+  await ui.press({ key: 'Escape' }, ui.search())
+  assert.equal(ui.panels(), 0)
+  assert.deepEqual(h.directory.store.getSnapshot().current, AUTO)
+  await ui.expectSwitch(PLAIN, undefined)
+  assert.equal(ui.panels(), 1)
+  assert.ok(ui.doc.querySelector('.t3mp-effort-column [role=status]'))
+  await ui.model(PLAIN)
+  assert.equal(ui.panels(), 1)
+  assert.deepEqual(h.calls, [AUTO, PLAIN])
+  await ui.press({ key: 'Escape' }, ui.search())
+  assert.equal(ui.panels(), 0)
+  assert.deepEqual(h.directory.store.getSnapshot().current, PLAIN)
+})
+
+test('picker ignores fractional trigger jitter but tracks movement and viewport edges', async t => {
+  const ui = await mount(t, sessions(host(A)))
+  let rect = { right: 640, top: 519.984375 }
+  ui.triggers()[0].getBoundingClientRect = () => rect
+  await ui.open()
+  const panel = ui.doc.querySelector('.t3mp-panel')
+  const move = async (right, top) => ui.act(async () => {
+    rect = { right, top }
+    ui.window.dispatchEvent(new ui.window.Event('resize'))
+    await new Promise(resolve => ui.window.requestAnimationFrame(resolve))
+  })
+  const start = [panel.style.left, panel.style.top]
+  await move(640.25, 520.5)
+  assert.deepEqual([panel.style.left, panel.style.top], start)
+  await move(820, 600)
+  assert.deepEqual([panel.style.left, panel.style.top], ['460px', '246px'])
+  ui.window.innerWidth = 983.5
+  await move(820, 600)
+  assert.equal(panel.style.left, '459.5px')
+})
+
+test('plain models keep the effort slot stable without adding keyboard targets', async t => {
+  const h = host(A)
+  const ui = await mount(t, sessions(h), [], undefined, undefined, undefined, { locale: 'zh' })
+  await ui.open()
+  const column = ui.doc.querySelector('.t3mp-effort-column')
+  const panel = ui.doc.querySelector('.t3mp-panel')
+  const left = panel.style.left
+  await ui.model(PLAIN)
+  assert.ok(column.isConnected)
+  assert.equal(panel.style.left, left)
+  assert.equal(column.querySelector('[role=status]').textContent, '此模型不支持调整')
+  assert.ok(!column.querySelector('button, [role=menu], [tabindex]'))
+  await ui.model(A)
+  assert.ok(column.isConnected && column.querySelector('button'))
+  assert.ok(!column.querySelector('[role=status]'))
+  await ui.act(async () => {
+    ui.window.innerWidth = 360
+    ui.window.dispatchEvent(new ui.window.Event('resize'))
+  })
+  const footerHeight = () => ui.window.getComputedStyle(panel.querySelector('.t3mp-effort-row')).height
+  const height = footerHeight()
+  await ui.model(PLAIN)
+  assert.ok(!panel.querySelector('.t3mp-effort-column, button.t3mp-effort-row'))
+  assert.equal(footerHeight(), height)
+  assert.match(panel.querySelector('.t3mp-effort-row').textContent, /不支持调整/)
+  assert.ok(panel.contains(ui.doc.activeElement))
+})
+
+test('focused row activation parks focus in search before the host disables rows; a refusal allows retry', async t => {
+  const lines = captureWarnings(t)
+  const h = host(A)
+  const request = Promise.withResolvers()
+  h.next(() => request.promise)
+  const ui = await mount(t, sessions(h))
+  const low = await ui.effortChoice('Low')
+  const row = ui.doc.querySelector('.t3mp-main [data-t3mp-index="2"]')
+  // Enter and Space on the native model button generate a click in the browser.
+  row.focus()
+  await ui.click(row)
+  assert.ok(row.disabled && low.disabled)
+  assert.ok(ui.doc.activeElement === ui.search(), 'focus survives disabling the keyboard-activated row')
+  await ui.click(low)
+  assert.deepEqual(h.calls, [AUTO])
+  await ui.act(async () => { request.resolve(refused()); await request.promise })
+  assert.equal(ui.panels(), 1)
+  assert.ok(ui.doc.activeElement === ui.search() && !row.disabled && !low.disabled)
+  assert.deepEqual(h.directory.store.getSnapshot().current, A)
+  assert.equal(lines.length, 1)
+  await ui.click(row)
+  assert.equal(row.getAttribute('aria-checked'), 'true')
+  await ui.click(low)
+  assert.deepEqual(h.calls, [AUTO, AUTO, { ...AUTO, reasoningEffort: 'low' }])
+  assert.equal(ui.panels(), 0)
+})
+
+test('narrow picker blocks the previous effort entry until the switch settles, then keeps Back navigation', async t => {
+  const h = host(A)
+  const request = Promise.withResolvers()
+  // Delay the directory's selecting snapshot as well as the response.
+  const select = h.directory.select
+  h.directory.select = async selection => { await request.promise; return select(selection) }
+  const ui = await mount(t, sessions(h))
+  ui.window.innerWidth = 390
+  await ui.model(AUTO)
+  const footer = ui.doc.querySelector('.t3mp-effort-row')
+  assert.ok(footer.disabled, 'cannot open the previous model’s efforts while switching')
+  await ui.click(footer)
+  assert.ok(!ui.doc.querySelector('.t3mp-back'))
+  await ui.act(async () => { request.resolve(); await request.promise })
+  assert.ok(footer.isConnected && !footer.disabled && !ui.doc.querySelector('.t3mp-effort-column'))
+  assert.match(footer.title, /Auto model/)
+  await ui.click(footer)
+  await ui.press({ key: 'Escape' }, ui.search())
+  assert.ok(ui.doc.querySelector('.t3mp-effort-row') && !ui.doc.querySelector('.t3mp-back'))
+  await ui.click(ui.doc.querySelector('.t3mp-effort-row'))
+  await ui.click(ui.doc.querySelector('[data-t3mp-index="3"]'))
+  assert.deepEqual(h.calls, [AUTO, { ...AUTO, reasoningEffort: 'high' }])
+  assert.equal(ui.panels(), 0)
+})
+
+test('dismissed selections cannot steal outside focus or close a newly opened picker', async t => {
+  const h = host(A)
+  const ui = await mount(t, sessions(h))
+  const outside = ui.doc.body.appendChild(ui.doc.createElement('button'))
+  const dismiss = async () => {
+    await ui.act(async () => {
+      outside.dispatchEvent(new ui.window.MouseEvent('mousedown', { bubbles: true }))
+      outside.focus()
+    })
+    assert.equal(ui.panels(), 0)
+  }
+  const effort = Promise.withResolvers()
+  h.next(() => effort.promise)
+  await ui.effort('High')
+  await dismiss()
+  await ui.act(async () => { effort.resolve({ ok: true }); await effort.promise })
+  assert.ok(ui.doc.activeElement === outside, 'late effort success leaves outside focus alone')
+  assert.equal(ui.panels(), 0)
+
+  const jump = Promise.withResolvers()
+  h.next(() => jump.promise)
+  await ui.open()
+  await ui.press({ key: '3', ctrlKey: true }, ui.search())
+  await dismiss()
+  await ui.open()
+  await searchFor(ui, 'twin')
+  await ui.act(async () => { jump.resolve({ ok: true }); await jump.promise })
+  assert.equal(ui.panels(), 1)
+  assert.ok(ui.doc.activeElement === ui.search())
+  assert.equal(ui.search().value, 'twin')
+  assert.deepEqual(h.directory.store.getSnapshot().current, AUTO)
+  await ui.press({ key: 'Enter' }, ui.search())
+  assert.deepEqual(h.calls, [{ ...A, reasoningEffort: 'high' }, AUTO, { ...A, reasoningEffort: 'high' }])
+})
+
+for (const [platform, modifier] of [['Linux', 'ctrlKey'], ['MacIntel', 'metaKey']]) {
+  test(`${platform} number jumps close on adjustable models, including the current one`, async t => {
+    const h = host(PLAIN)
+    const ui = await mount(t, sessions(h), [], undefined, undefined, undefined, { platform })
+    for (const route of [A, TWIN]) {
+      await ui.model(route)
+      assert.equal(ui.panels(), 1)
+      assert.ok((await ui.press({ key: '2', [modifier]: true }, ui.search())).defaultPrevented)
+      assert.equal(ui.panels(), 0)
+      assert.ok(ui.doc.activeElement === ui.triggers()[0])
+    }
+    assert.deepEqual(h.calls, [A, TWIN])
+  })
+}
 
 test('desktop arrows and jump shortcuts follow keyboard focus without selecting in the other list', async t => {
   const h = host({ ...A, reasoningEffort: 'high' })
@@ -243,6 +445,24 @@ test('resize clamps the extension, preserves model scroll and never strands focu
   assert.deepEqual(h.calls, [{ ...A, reasoningEffort: 'low' }])
 })
 
+test('narrow effort button becoming a status keeps Escape available after a catalog refresh', async t => {
+  const h = host(A)
+  const ui = await mount(t, sessions(h))
+  ui.window.innerWidth = 360
+  await ui.open()
+  const button = ui.doc.querySelector('button.t3mp-effort-row')
+  await ui.act(async () => button.focus())
+  assert.ok(ui.doc.activeElement === button)
+  const next = structuredClone(groups)
+  delete next[0].models[0].reasoning
+  await ui.act(async () => h.directory.publish({ groups: next }))
+  assert.ok(ui.doc.querySelector('.t3mp-effort-row[role=status]'))
+  assert.ok(ui.doc.activeElement === ui.search(), 'focus returns to search when the button disappears')
+  await ui.press({ key: 'Escape' }, ui.doc.activeElement)
+  assert.equal(ui.panels(), 0)
+  assert.deepEqual(h.calls, [])
+})
+
 test('catalog changes remove unavailable effort targets and restore model shortcuts', async t => {
   const h = host(A)
   const ui = await mount(t, sessions(h))
@@ -263,8 +483,9 @@ test('catalog changes remove unavailable effort targets and restore model shortc
   await ui.click(low)
   await ui.act(async () => h.directory.publish({ pending: false }))
   await update([])
-  assert.ok(!ui.doc.querySelector('.t3mp-effort-column, .t3mp-effort-row'))
-  assert.equal(ui.window.getComputedStyle(ui.doc.querySelector('.t3mp-panel')).width, '360px')
+  assert.equal(ui.doc.querySelector('.t3mp-effort-column [role=status]')?.textContent, 'Not adjustable for this model')
+  assert.ok(!ui.doc.querySelector('.t3mp-effort-column button, .t3mp-effort-column [role=menu], button.t3mp-effort-row'))
+  assert.equal(ui.window.getComputedStyle(ui.doc.querySelector('.t3mp-panel')).width, '512px')
   assert.deepEqual(h.calls, [])
 })
 
@@ -345,7 +566,7 @@ test('a stale preference falls back to a supported default or no effort on the c
     if (supported?.defaultEffort) assert.match(ui.triggers()[0].getAttribute('aria-label'), /Low/)
     if (!supported) {
       await ui.open()
-      assert.ok(!ui.doc.querySelector('.t3mp-effort-row, .t3mp-effort-column'), 'no effort control on a plain model')
+      assert.ok(!ui.doc.querySelector('button.t3mp-effort-row, .t3mp-effort-column button'), 'no effort control on a plain model')
     }
   }
 })
@@ -368,6 +589,7 @@ for (const [route, follow, manual] of [
     await ui.expectSwitch(route, manual.toLowerCase())
     const retry = h.calls.length
     await ui.effort(follow)
+    assert.equal(ui.panels(), 0, 'accepted reset closes the picker')
     assert.deepEqual(h.calls.slice(retry), [route], 'accepted reset also omits reasoningEffort')
     await changeDefaultToEconomy(ui, h, route)
     assert.match(ui.triggers()[0].getAttribute('aria-label'), /Economy/, 'current session follows the changed default')
@@ -405,6 +627,7 @@ test('reset on an implicit current selection drops only its saved route, without
   await ui.act(async () => { h.directory.publish({ current: { ...A } }) })
   const before = h.calls.length
   await ui.effort('Default (Medium)')
+  assert.equal(ui.panels(), 0, 'confirming the implicit default closes the picker')
   assert.equal(h.calls.length, before, 'an already-implicit session needs no Host selection')
   ui = await ui.reload()
   await ui.expectSwitch(B, 'low')      // Same display labels and model ID, different provider ID.
@@ -664,6 +887,7 @@ test('picker rail and search share a control height without changing the model r
   const ui = await mount(t, sessions(host(A)))
   await ui.open()
   const style = selector => ui.window.getComputedStyle(ui.doc.querySelector(selector))
+  assert.equal(style('.t3mp-trigger').display, 'flex', 'provider glyphs cannot shift an inline button baseline')
   assert.equal(style('.t3mp-search-input').height, '34px')
   assert.equal(style('.t3mp-rail-button').height, '34px')
   assert.equal(style('.t3mp-rail-button').width, '34px')
