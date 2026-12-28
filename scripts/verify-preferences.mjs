@@ -250,7 +250,7 @@ test('plain models keep the effort slot stable without adding keyboard targets',
   assert.ok(panel.contains(ui.doc.activeElement))
 })
 
-test('focused row activation parks focus in search before the host disables rows; a refusal allows retry', async t => {
+test('a pending model keeps the focused highlight and native button states; a refusal allows retry', async t => {
   const lines = captureWarnings(t)
   const h = host(A)
   const request = Promise.withResolvers()
@@ -258,16 +258,33 @@ test('focused row activation parks focus in search before the host disables rows
   const ui = await mount(t, sessions(h))
   const low = await ui.effortChoice('Low')
   const row = ui.doc.querySelector('.t3mp-main [data-t3mp-index="2"]')
+  const panel = row.closest('[role=dialog]')
+  const star = row.nextElementSibling
+  const buttons = [...panel.querySelectorAll('[role=menu] button')]
+  const follow = await ui.effortChoice('Default (Medium)')
   // Enter and Space on the native model button generate a click in the browser.
   row.focus()
+  row.dispatchEvent(new ui.window.MouseEvent('pointermove', { bubbles: true }))
+  assert.ok(row.classList.contains('t3mp-row-active'))
+  const buttonStates = () => buttons.map(button => [button.className, button.tabIndex])
+  const highlighted = buttonStates()
   await ui.click(row)
-  assert.ok(row.disabled && low.disabled)
-  assert.ok(ui.doc.activeElement === ui.search(), 'focus survives disabling the keyboard-activated row')
+  assert.equal(panel.querySelectorAll('button:disabled').length, 0, 'no column-wide dimming or lost hover')
+  assert.equal(panel.getAttribute('aria-busy'), 'true')
+  assert.ok(buttons.every(button => button.isConnected && button.getAttribute('aria-disabled') === 'true'))
+  assert.deepEqual(buttonStates(), highlighted)
+  assert.ok(ui.doc.activeElement === row && row.tabIndex === 0)
+  await ui.click(row)
+  await ui.click(star)
+  assert.equal(star.getAttribute('aria-checked'), 'false')
   await ui.click(low)
+  await ui.click(follow)
+  assert.equal(ui.panels(), 1, 'confirming the previous effort cannot dismiss a pending switch')
   assert.deepEqual(h.calls, [AUTO])
   await ui.act(async () => { request.resolve(refused()); await request.promise })
   assert.equal(ui.panels(), 1)
-  assert.ok(ui.doc.activeElement === ui.search() && !row.disabled && !low.disabled)
+  assert.ok(ui.doc.activeElement === row && row.classList.contains('t3mp-row-active'))
+  assert.ok(!panel.matches('[aria-busy=true]') && !panel.querySelector('[aria-disabled=true]'))
   assert.deepEqual(h.directory.store.getSnapshot().current, A)
   assert.equal(lines.length, 1)
   await ui.click(row)
@@ -275,6 +292,57 @@ test('focused row activation parks focus in search before the host disables rows
   await ui.click(low)
   assert.deepEqual(h.calls, [AUTO, AUTO, { ...AUTO, reasoningEffort: 'low' }])
   assert.equal(ui.panels(), 0)
+})
+
+test('a pending effort preserves focus, shortcut labels and hover eligibility until confirmation', async t => {
+  const h = host(A)
+  const request = Promise.withResolvers()
+  h.next(() => request.promise)
+  const ui = await mount(t, sessions(h))
+  const low = await ui.effortChoice('Low')
+  await ui.act(async () => low.focus())
+  await ui.click(low)
+  assert.ok(low.matches(':not(:disabled)'), 'the effort hover rule still applies')
+  assert.ok(ui.doc.activeElement === low)
+  assert.equal(low.querySelector('kbd')?.textContent, 'Ctrl+2')
+  assert.equal(low.getAttribute('aria-disabled'), 'true')
+  await ui.press({ key: '1', ctrlKey: true }, low)
+  await ui.click(low)
+  await ui.click(ui.doc.querySelector('.t3mp-main [data-t3mp-index="2"]'))
+  assert.deepEqual(h.calls, [{ ...A, reasoningEffort: 'low' }])
+  assert.equal(ui.panels(), 1)
+  await ui.act(async () => request.resolve({ ok: true }))
+  assert.equal(ui.panels(), 0)
+  assert.ok(ui.doc.activeElement === ui.triggers()[0])
+})
+
+test('selection locks before React renders or the directory reports pending', async t => {
+  const h = host(A)
+  const request = Promise.withResolvers()
+  const select = h.directory.select
+  h.directory.select = async selection => { await request.promise; return select(selection) }
+  const ui = await mount(t, sessions(h))
+  const low = await ui.effortChoice('Low')
+  const follow = await ui.effortChoice('Default (Medium)')
+  const row = ui.doc.querySelector('.t3mp-main [data-t3mp-index="2"]')
+  const star = row.nextElementSibling
+  await ui.act(async () => {
+    h.directory.publish({ pending: B })
+    low.click()
+  })
+  await ui.act(async () => h.directory.publish({ pending: null }))
+  await ui.act(async () => {
+    row.click()
+    low.click()
+    follow.click()
+    star.click()
+    ui.window.dispatchEvent(new ui.window.KeyboardEvent('keydown', { key: '4', ctrlKey: true }))
+  })
+  await ui.act(async () => request.resolve())
+  assert.deepEqual(h.calls, [AUTO])
+  assert.equal(ui.panels(), 1)
+  assert.equal(star.getAttribute('aria-checked'), 'false')
+  assert.equal(row.getAttribute('aria-checked'), 'true')
 })
 
 test('narrow picker blocks the previous effort entry until the switch settles, then keeps Back navigation', async t => {
@@ -287,11 +355,11 @@ test('narrow picker blocks the previous effort entry until the switch settles, t
   ui.window.innerWidth = 390
   await ui.model(AUTO)
   const footer = ui.doc.querySelector('.t3mp-effort-row')
-  assert.ok(footer.disabled, 'cannot open the previous model’s efforts while switching')
+  assert.ok(!footer.disabled && footer.getAttribute('aria-disabled') === 'true')
   await ui.click(footer)
   assert.ok(!ui.doc.querySelector('.t3mp-back'))
   await ui.act(async () => { request.resolve(); await request.promise })
-  assert.ok(footer.isConnected && !footer.disabled && !ui.doc.querySelector('.t3mp-effort-column'))
+  assert.ok(footer.isConnected && !footer.matches(':disabled, [aria-disabled=true]') && !ui.doc.querySelector('.t3mp-effort-column'))
   assert.match(footer.title, /Auto model/)
   await ui.click(footer)
   await ui.press({ key: 'Escape' }, ui.search())
@@ -479,7 +547,7 @@ test('catalog changes remove unavailable effort targets and restore model shortc
   assert.equal(ui.doc.querySelector('.t3mp-model-row kbd')?.textContent, 'Ctrl+1')
   const low = await ui.effortChoice('Low')
   await ui.act(async () => h.directory.publish({ pending: true }))
-  assert.ok(low.disabled)
+  assert.ok(!low.disabled && low.getAttribute('aria-disabled') === 'true')
   await ui.click(low)
   await ui.act(async () => h.directory.publish({ pending: false }))
   await update([])
@@ -881,6 +949,30 @@ test('only providers scroll: favorites and its divider stay outside the scrollpo
   assert.ok(providers.every(button => scroller.contains(button)))
   assert.ok(!scroller.contains(star))
   assert.ok(!scroller.contains(rail.querySelector('.t3mp-rail-divider')))
+})
+
+test('rail providers split the gap without extending past the first or last button', async t => {
+  const h = host(A)
+  h.directory.publish({ groups: [...groups, { ...groups[1], id: 'third', name: 'Third' }] })
+  const ui = await mount(t, sessions(h))
+  await ui.open()
+  const rail = ui.doc.querySelector('.t3mp-rail-inner')
+  assert.equal(ui.window.getComputedStyle(rail).gap, '2px')
+  // jsdom has no pseudo-element layout. Resolve the same CSS on a child of each button.
+  const sheet = ui.doc.querySelector('style[data-t3-model-picker]')
+  sheet.textContent = sheet.textContent.replaceAll('::before', ' > .hit-probe')
+  const hitBox = button => {
+    const probe = button.appendChild(ui.doc.createElement('span'))
+    probe.className = 'hit-probe'
+    const style = ui.window.getComputedStyle(probe)
+    if (style.position !== 'absolute') return null
+    assert.match(style.content, /^(?:''|"")$/)
+    return [style.top, style.right, style.bottom, style.left].map(parseFloat)
+  }
+  assert.deepEqual([...rail.children].map(hitBox), [
+    [0, 0, -1, 0], [-1, 0, -1, 0], [-1, 0, 0, 0],
+  ])
+  assert.equal(hitBox(ui.rail('favorites')), null)
 })
 
 test('picker rail and search share a control height without changing the model row stride', async t => {
@@ -1526,7 +1618,7 @@ test('an outstanding selection stays locked even when the host refresh changes s
   await ui.act(async () => h.directory.publish({ status: 'ready', pending: B }))
   await advance(tick, ui, 300000)
   assert.equal(refreshes, 0)
-  assert.ok(ui.doc.querySelector('[data-t3mp-row]').disabled)
+  assert.ok(ui.doc.querySelector('[data-t3mp-row][aria-disabled=true]:not(:disabled)'))
   await ui.act(async () => h.directory.publish({ current: B, pending: null }))
   await tick(ui, 1500)
   assert.equal(refreshes, 1)
@@ -2549,7 +2641,9 @@ test('pending or selecting seats cannot activate a highlighted model or effort',
   await searchFor(ui, 'plain')
   const checkBusy = async patch => {
     await ui.act(async () => h.directory.publish(patch))
-    assert.ok(ui.doc.querySelector('.t3mp-row-active').disabled)
+    const active = ui.doc.querySelector('.t3mp-row-active')
+    assert.ok(active.matches('[aria-disabled=true]:not(:disabled)'))
+    await ui.click(active)
     assert.ok(!(await ui.press({ key: '1', ctrlKey: true }, ui.search())).defaultPrevented)
     await ui.press({ key: 'Enter' }, ui.search())
     assert.deepEqual(h.calls, [])
@@ -2666,12 +2760,19 @@ test('large catalogs virtualize flat and grouped lists across scrolling, resizin
   assert.ok(rendered.length > 0 && rendered.length < 40, `virtualized window size: ${rendered.length}`)
   assert.ok(rendered.includes('M #40'), 'growing past threshold renders rows at current scrollTop')
   assert.equal(offscreenReads, 0, 'off-screen rows need no accessible labels yet')
+  // A wheel jump can unmount the keyboard target while a selection is pending.
+  const focused = list.querySelector('button[data-t3mp-index="40"]')
+  focused.focus()
+  assert.ok(ui.doc.activeElement === focused)
   // Non-overlapping jumps need the full buffer ahead, but not another one behind.
   for (const [top, direction] of [[6000, 1], [2000, -1]]) {
     await ui.act(async () => {
       list.scrollTop = top
       list.dispatchEvent(new ui.window.Event('scroll'))
     })
+    assert.ok(!focused.isConnected)
+    assert.ok(ui.doc.activeElement === ui.search(), 'keep Escape inside the picker after a focused row unmounts')
+    assert.equal(list.scrollTop, top)
     const indices = [...list.querySelectorAll('button[data-t3mp-row]')].map(row => Number(row.dataset.t3mpIndex))
     const first = top / 40 - 1 // 6px inset leaves the preceding row partially visible.
     const last = first + 6

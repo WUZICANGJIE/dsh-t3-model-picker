@@ -914,7 +914,7 @@ window.__ModuleLoader__.load({
         }
         for (const entry of mounted.keys()) {
           const state = entry.store.getSnapshot()
-          if (state.status === 'selecting' || state.pending) {
+          if (selectionPending(state)) {
             update({ phase: 'busy' })
             retryAt = Date.now() + 1500
             armExpiry()
@@ -1904,7 +1904,7 @@ window.__ModuleLoader__.load({
     }
 
     const ModelRow = memo(function ModelRow({
-      row, index, isFavorite, isSelected, unavailable, disabled,
+      row, index, isFavorite, isSelected, unavailable, disabled, busy, rowRef,
       image, builtin, accentStyle, initials, unavailableText, favLabel, shortcutTitle,
     }) {
       const name = row.model.name
@@ -1912,13 +1912,13 @@ window.__ModuleLoader__.load({
       const ariaLabel = unavailable
         ? (ariaBase ? `${ariaBase} · ${unavailableText}` : unavailableText)
         : ariaBase
-      return h('div', { className: 't3mp-model-row', role: 'none' },
+      return h('div', { ref: rowRef, className: 't3mp-model-row', role: 'none' },
         h(Button, {
           size: 'sm', role: 'menuitemradio', tabIndex: -1,
           'aria-label': ariaLabel, 'aria-keyshortcuts': shortcutTitle ? JUMP_SHORTCUTS[index] : undefined,
           title: unavailable ? ariaLabel : undefined,
           'aria-checked': isSelected,
-          'aria-disabled': disabled || undefined,
+          'aria-disabled': disabled || busy || undefined,
           'data-t3mp-row': '',
           'data-t3mp-index': index,
           className: disabled ? 't3mp-row t3mp-row-disabled' : 't3mp-row',
@@ -1942,6 +1942,7 @@ window.__ModuleLoader__.load({
         ),
         h(Button, {
           size: 'sm', role: 'menuitemcheckbox', tabIndex: -1, disabled,
+          'aria-disabled': busy || undefined,
           className: isFavorite ? 't3mp-star t3mp-star-on' : 't3mp-star',
           'aria-label': `${favLabel} · ${ariaBase} · ${row.provider} / ${row.model.id}`,
           'aria-checked': isFavorite,
@@ -1950,7 +1951,7 @@ window.__ModuleLoader__.load({
       )
     })
 
-    const EffortRow = memo(function EffortRow({ choice, index, isSelected, disabled, onChoose, tabStop, shortcuts }) {
+    const EffortRow = memo(function EffortRow({ choice, index, isSelected, busy, onChoose, tabStop, shortcuts }) {
       return h(Button, {
         size: 'sm', role: 'menuitemradio', tabIndex: tabStop ? 0 : -1,
         title: choice.label,
@@ -1958,8 +1959,8 @@ window.__ModuleLoader__.load({
         'data-t3mp-row': '',
         'data-t3mp-index': index,
         className: 't3mp-row',
+        'aria-disabled': busy || undefined,
         onClick: onChoose ? () => onChoose(choice.effort) : undefined,
-        disabled,
       },
         h('span', { className: 't3mp-row-title' },
           h('span', { className: 't3mp-row-name' }, choice.label),
@@ -1987,12 +1988,16 @@ window.__ModuleLoader__.load({
       )
     })
 
+    function selectionPending(state) {
+      return state.status === 'selecting' || Boolean(state.pending)
+    }
+
     /**
      * The portaled picker card, mounted ONLY while open so closed seats carry
      * zero search/index/DOM/listener overhead.
      */
     function ModelPickerPanel({
-      initialPane, state, busy, currentEntry, reasoning, effortLabel, effortContext,
+      initialPane, state, busy, isBusy, currentEntry, reasoning, effortLabel, effortContext,
       favorites, providerIcons, providerBrands, routable,
       triggerRef, panelRef, searchRef, lastActionRef,
       reload, close, chooseModel, chooseEffort, t,
@@ -2173,11 +2178,11 @@ window.__ModuleLoader__.load({
       // A catalog refresh can remove the focused option without emitting blur.
       useLayoutEffect(() => {
         if (!hasEfforts && submenu) setSubmenu(false)
-        if (focusedEffort !== null && (!effortListRef.current?.contains(document.activeElement) || busy)) {
+        if (focusedEffort !== null && !effortListRef.current?.contains(document.activeElement)) {
           setFocusedEffort(null)
           searchRef.current?.focus({ preventScroll: true })
         }
-      }, [busy, effortChoices, effortColumn, focusedEffort, hasEfforts, submenu])
+      }, [effortChoices, effortColumn, focusedEffort, hasEfforts, submenu])
 
       // Only virtualize large lists when real browser layout exists (never in jsdom).
       const shouldVirtualize = !effortPane && hasLayout && listed.rows.length > VIRTUAL_THRESHOLD
@@ -2326,21 +2331,23 @@ window.__ModuleLoader__.load({
         }
       }, [applyHighlightDom, metrics.rowHeight])
 
-      // Virtual targets may not have buttons yet. Use the same eligibility as rendering.
+      // Reserve native disabled for unavailable routes. A pending selection locks
+      // actions without dimming every button or dropping hover and keyboard focus.
       function modelDisabled(provider, unavailable = routableKnown && !routableSet.has(provider)) {
-        return busy || (unavailable && current?.provider !== provider)
+        return unavailable && current?.provider !== provider
       }
 
       function canActivate(index) {
         if (!Number.isInteger(index) || index < 0 || index >= visibleCount) return false
-        return effortPane ? !busy : !modelDisabled(listed.rows[index].provider)
+        return effortPane || !modelDisabled(listed.rows[index].provider)
       }
 
       function activateIndex(index, shortcut) {
+        if (isBusy()) return
         // Only the focused column advertises and handles the shared number chords.
         const sideJump = inEfforts && shortcut !== undefined
         if (sideJump) {
-          if (busy || index >= effortChoices.length) return
+          if (index >= effortChoices.length) return
         } else if (!canActivate(index)) return
         shortcut?.preventDefault()
         shortcut?.stopPropagation()
@@ -2528,7 +2535,7 @@ window.__ModuleLoader__.load({
         }
         applyHighlightDom()
       }, [
-        applyHighlightDom, busy, current, effortChoices, effortPane, listed,
+        applyHighlightDom, current, effortChoices, effortPane, listed,
         routableKnown, routableSet, shouldVirtualize, virtualRange.start, virtualRange.end,
       ])
 
@@ -2641,6 +2648,7 @@ window.__ModuleLoader__.load({
         const star = target.closest('.t3mp-star')
         if (star) {
           event.stopPropagation()
+          if (isBusy()) return
           const row = latestRef.current.listed.rows[index]
           if (!row) return
           // Filtering or sorting can move this pair outside the mounted window.
@@ -2649,7 +2657,7 @@ window.__ModuleLoader__.load({
           return
         }
         latestRef.current.activateIndex(index)
-      }, [favorites])
+      }, [favorites, isBusy])
 
       const onListScroll = useCallback((event) => {
         if (virtualLayout === null) return
@@ -2751,10 +2759,11 @@ window.__ModuleLoader__.load({
       const preventMouseDown = useCallback((event) => { event.preventDefault() }, [])
       const stopMouseDown = useCallback((event) => { event.stopPropagation() }, [])
       const openEffortPane = useCallback(() => {
+        if (isBusy()) return
         resetListScroll()
         setSubmenu(true)
         searchRef.current?.focus({ preventScroll: true })
-      }, [resetListScroll])
+      }, [isBusy, resetListScroll])
       const backToModels = useCallback(() => {
         resetListScroll()
         setSubmenu(false)
@@ -2769,6 +2778,12 @@ window.__ModuleLoader__.load({
         [t],
       )
 
+      // Virtual scrolling or a catalog refresh can remove the focused row or
+      // narrow effort button. Keep Escape and pending shortcuts in this panel.
+      const restoreFocusRef = useCallback(node => () => {
+        if (node.contains(document.activeElement)) searchRef.current?.focus({ preventScroll: true })
+      }, [searchRef])
+
       const renderModelRow = (row, index) => {
         const isFavorite = favoriteKeys.has(row.key)
         const isSelected = current !== null
@@ -2779,12 +2794,14 @@ window.__ModuleLoader__.load({
         const meta = catalogIndex.providerMetaById.get(row.provider)
         return h(ModelRow, {
           key: row.key,
+          rowRef: restoreFocusRef,
           row,
           index,
           isFavorite,
           isSelected,
           unavailable,
           disabled,
+          busy,
           image: iconMap.get(row.provider),
           builtin: providerBuiltins.get(row.provider),
           accentStyle: meta?.accentStyle,
@@ -2805,7 +2822,7 @@ window.__ModuleLoader__.load({
           isSelected: index === selected,
           tabStop: effortColumn && choice.key === tabKey,
           shortcuts: !effortColumn || inEfforts,
-          disabled: busy,
+          busy,
           onChoose: effortColumn ? chooseEffort : undefined,
         }))
       }, [busy, chooseEffort, current, effortChoices, effortColumn, focusedEffort, inEfforts])
@@ -3001,21 +3018,17 @@ window.__ModuleLoader__.load({
       }, [backToModels, catalogIndex, compact, current?.provider, effortPane, favSnap, preventMouseDown,
         reload, routableSet, showLoadError, state.error, state.failures, state.status, t])
 
-      // A refresh may replace the narrow button with static text while it owns focus.
-      const effortButtonRef = useCallback(button => () => {
-        if (document.activeElement === button) searchRef.current?.focus({ preventScroll: true })
-      }, [searchRef])
-
       const effortRow = useMemo(() => {
         if (!showEffortRow) return null
         if (!hasEfforts) return h('div', { className: 't3mp-effort-row t3mp-effort-static', role: 'status' },
           t('effort.row'), ' · ', t('effort.fixedShort'))
         return h(Button, {
           size: 'sm',
-          ref: effortButtonRef,
+          ref: restoreFocusRef,
           className: 't3mp-effort-row',
           title: effortContext,
-          disabled: busy || current === null,
+          disabled: current === null,
+          'aria-disabled': busy || undefined,
           onMouseDown: preventMouseDown,
           onClick: openEffortPane,
         },
@@ -3024,13 +3037,14 @@ window.__ModuleLoader__.load({
           h('span', { className: 't3mp-effort-value' }, effortLabel ?? ''),
           EFFORT_CHEVRON_EL,
         )
-      }, [busy, current, effortButtonRef, effortContext, effortLabel, hasEfforts, openEffortPane, pane, preventMouseDown, showEffortRow, t])
+      }, [busy, current, restoreFocusRef, effortContext, effortLabel, hasEfforts, openEffortPane, pane, preventMouseDown, showEffortRow, t])
 
       return h(MenuSurface, {
         ref: panelRef,
         className: compact ? 't3mp-panel t3mp-compact' : effortColumn ? 't3mp-panel t3mp-wide' : 't3mp-panel',
         tabIndex: -1,
         role: 'dialog',
+        'aria-busy': busy || undefined,
         'aria-label': effortPane ? effortContext ?? t('effort.row') : t('panel.aria'),
         onKeyDown: onPanelKeyDown,
       },
@@ -3106,6 +3120,12 @@ window.__ModuleLoader__.load({
       useEffect(() => open ? routable.watch() : undefined, [open, routable])
       const [initialPane, setInitialPane] = useState(FAVORITES_PANE)
       const [submitting, setSubmitting] = useState(false)
+      const submittingRef = useRef(false)
+      const busy = submitting || selectionPending(state)
+      // A second input can arrive before either React or the host publishes the lock.
+      const isBusy = useCallback(() => {
+        return busy || submittingRef.current || selectionPending(directory.getSnapshot())
+      }, [busy, directory])
       const [toast, setToast] = useState(null)
 
       const rootRef = useRef(null)
@@ -3179,8 +3199,7 @@ window.__ModuleLoader__.load({
         const purpose = onAccepted ? 'effort' : 'models'
         const panel = panelRef.current
         lastActionRef.current = 'select'
-        // A focused button can lose focus (and dismiss the panel) when select disables it.
-        searchRef.current?.focus({ preventScroll: true })
+        submittingRef.current = true
         setSubmitting(true)
         let text
         try {
@@ -3201,6 +3220,7 @@ window.__ModuleLoader__.load({
           warnFailure(purpose, 'select', 'failed', error)
           text = t('error.action', { message: error?.message ?? String(error) })
         } finally {
+          submittingRef.current = false
           setSubmitting(false)
         }
         setToast({ seq: ++toastSeq.current, text })
@@ -3227,7 +3247,7 @@ window.__ModuleLoader__.load({
       }, [t])
 
       const chooseEffort = useCallback((effort) => {
-        if (current === null) return
+        if (current === null || isBusy()) return
         const selection = {
           provider: current.provider,
           model: current.model,
@@ -3240,7 +3260,7 @@ window.__ModuleLoader__.load({
           return
         }
         void submit(selection, { onAccepted: saveAcceptedEffort })
-      }, [close, current, saveAcceptedEffort, submit])
+      }, [close, current, isBusy, saveAcceptedEffort, submit])
 
       // Outside press closes the card.
       useEffect(() => {
@@ -3317,7 +3337,8 @@ window.__ModuleLoader__.load({
           h(ModelPickerPanel, {
             initialPane,
             state,
-            busy: submitting || state.status === 'selecting' || Boolean(state.pending),
+            busy,
+            isBusy,
             currentEntry,
             reasoning,
             effortLabel,
@@ -3414,6 +3435,12 @@ window.__ModuleLoader__.load({
 .t3mp-rail .t3mp-rail-button {
   position: relative; width: 34px; height: 34px; flex: none; padding: 0;
 }
+/* Square hit boxes cover the rounded corners and split each 2px provider gap. */
+.t3mp-rail-inner > .t3mp-rail-button::before {
+  content: ''; position: absolute; inset: -1px 0;
+}
+.t3mp-rail-inner > .t3mp-rail-button:first-child::before { top: 0; }
+.t3mp-rail-inner > .t3mp-rail-button:last-child::before { bottom: 0; }
 .t3mp-rail-on::after {
   content: ''; position: absolute; right: -9px; top: 50%; width: 3px; height: 20px;
   transform: translateY(-50%); border-radius: 999px 0 0 999px; background: var(--dsw-alias-brand-primary);
