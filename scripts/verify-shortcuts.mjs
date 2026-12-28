@@ -305,6 +305,7 @@ async function main() {
   await mac.click(mac.triggers()[0])
   check('clicking the trigger again closes it', mac.panels() === 0, `panels=${mac.panels()}`)
 
+  mac.window.innerWidth = 400
   await mac.press(MAC)
   const effortRow = mac.window.document.querySelector('.t3mp-effort-row')
   check('the effort footer is reachable while open', effortRow !== null)
@@ -358,6 +359,7 @@ async function main() {
 
   console.log('\nWindows and Linux, Ctrl+Shift:')
   const pc = await boot({ platform: 'Win32', locale: 'zh' })
+  pc.window.innerWidth = 400
   await pc.render(1)
   check('the tooltip advertises Ctrl+Shift+M off macOS', pc.triggers()[0].title.endsWith('Ctrl+Shift+M'), pc.triggers()[0].title)
   await pc.press(MAC)
@@ -374,8 +376,11 @@ async function main() {
   check('Ctrl+Shift+M closes the card', pc.panels() === 0, `panels=${pc.panels()}`)
 
   // A layout where M is not the letter m, such as Dvorak or a non-Latin one.
+  pc.window.innerWidth = 1024
   await pc.press({ ctrlKey: true, shiftKey: true, code: 'KeyM', key: 'ь' })
   check('the chord follows the physical key, not the layout', pc.panels() === 1, `panels=${pc.panels()}`)
+  check('Chinese effort column opens beside the models',
+    pc.window.document.querySelector('.t3mp-effort-title')?.textContent === '推理等级')
 
   const scrolled = []
   pc.window.Element.prototype.scrollIntoView = function () { scrolled.push(this) }

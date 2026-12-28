@@ -12,15 +12,15 @@
  * directory (`ctx.modelDirectories`) that seat and the `/model` popup use.
  * A switch made here is what those surfaces show next.
  *
- * Shape and behavior follow T3 Code's ProviderModelPicker: a 44px provider
+ * Shape and behavior follow T3 Code's ProviderModelPicker: a 52px provider
  * rail on the left (Favorites first), a search field at the top of
  * the results column, an inline provider icon and a star toggle per row, and
  * Cmd/Ctrl+1..9 jump shortcuts for the first nine rows of
  * the visible list. Four deliberate departures:
  *   - search results are grouped under provider headings, where T3 renders one
  *     flat ranked list;
- *   - a footer row keeps the reasoning-effort selector reachable, since the
- *     shadowed seat was the only surface that exposed it in the composer;
+ *   - reasoning effort sits beside the models, or in a footer submenu when
+ *     the viewport cannot fit both lists;
  *   - the row of the model in use carries a check mark, because this seat is
  *     single-select and the trigger is not always in view;
  *   - Cmd/Ctrl+Shift+M opens and closes the card, which T3 leaves to the
@@ -184,6 +184,7 @@ window.__ModuleLoader__.load({
       'error.sessionInUse': 'This session is already in use, possibly by another running DSH instance (such as dsh web or the desktop app). Quit other running DSH instances and try again.',
       'action.retry': 'Retry',
       'effort.row': 'Effort',
+      'effort.title': 'Reasoning effort',
       'effort.forModel': 'Effort · {model}',
       'effort.notSaved': 'Effort applied, but this browser could not remember it.',
       'effort.providerDefault': 'Default',
@@ -259,6 +260,7 @@ window.__ModuleLoader__.load({
       'error.sessionInUse': '当前会话已被占用，可能是其他正在运行的 DSH 导致的（如其他 dsh web、桌面端），请退出其他正在运行的 DSH 后重试。',
       'action.retry': '重试',
       'effort.row': '推理等级',
+      'effort.title': '推理等级',
       'effort.forModel': '推理等级 · {model}',
       'effort.notSaved': '推理等级已应用，但未能保存在此浏览器中。',
       'effort.providerDefault': '默认',
@@ -1870,11 +1872,12 @@ window.__ModuleLoader__.load({
     // ------------------------------------------------------------------- view
 
     const PANEL_WIDTH = 360
+    const EFFORT_WIDTH = 152
     const PANEL_MAX_HEIGHT = 346
     const PANEL_MARGIN = 12
+    const fitsEffortColumn = () => window.innerWidth >= PANEL_WIDTH + EFFORT_WIDTH + 2 * PANEL_MARGIN
     // Provider IDs are strings, including legitimate 'favorites' and 'effort' routes.
     const FAVORITES_PANE = Symbol('favorites')
-    const EFFORT_PANE = Symbol('effort')
 
     // Both buttons share one logical row. Effort choices have no sibling action.
     function rowButton(target) {
@@ -1908,7 +1911,7 @@ window.__ModuleLoader__.load({
       return h('div', { className: 't3mp-model-row', role: 'none' },
         h(Button, {
           size: 'sm', role: 'menuitemradio', tabIndex: -1,
-          'aria-label': ariaLabel, 'aria-keyshortcuts': JUMP_SHORTCUTS[index],
+          'aria-label': ariaLabel, 'aria-keyshortcuts': shortcutTitle ? JUMP_SHORTCUTS[index] : undefined,
           title: unavailable ? ariaLabel : undefined,
           'aria-checked': isSelected,
           'aria-disabled': disabled || undefined,
@@ -1943,20 +1946,22 @@ window.__ModuleLoader__.load({
       )
     })
 
-    const EffortRow = memo(function EffortRow({ choice, index, isSelected, disabled }) {
+    const EffortRow = memo(function EffortRow({ choice, index, isSelected, disabled, onChoose, tabStop, shortcuts }) {
       return h(Button, {
-        size: 'sm', role: 'menuitemradio', tabIndex: -1,
-        'aria-checked': isSelected, 'aria-keyshortcuts': JUMP_SHORTCUTS[index],
+        size: 'sm', role: 'menuitemradio', tabIndex: tabStop ? 0 : -1,
+        title: choice.label,
+        'aria-checked': isSelected, 'aria-keyshortcuts': shortcuts ? JUMP_SHORTCUTS[index] : undefined,
         'data-t3mp-row': '',
         'data-t3mp-index': index,
         className: 't3mp-row',
+        onClick: onChoose ? () => onChoose(choice.effort) : undefined,
         disabled,
       },
         h('span', { className: 't3mp-row-title' },
           h('span', { className: 't3mp-row-name' }, choice.label),
         ),
         isSelected ? ROW_CHECK_EL : null,
-        JUMP_HINTS[index],
+        shortcuts ? JUMP_HINTS[index] : null,
       )
     })
 
@@ -1994,6 +1999,9 @@ window.__ModuleLoader__.load({
       const favSnap = useSnapshot(favorites)
 
       const [requestedPane, setPane] = useState(initialPane)
+      const [wide, setWide] = useState(fitsEffortColumn)
+      const [submenu, setSubmenu] = useState(false)
+      const [focusedEffort, setFocusedEffort] = useState(null)
       const [query, setQuery] = useState('')
       const [showInitialLoading, setShowInitialLoading] = useState(false)
       // Captured once on panel mount so renders never read synchronous layout.
@@ -2010,6 +2018,7 @@ window.__ModuleLoader__.load({
       const searchRef = useRef(null)
       const railRef = useRef(null)
       const listRef = useRef(null)
+      const effortListRef = useRef(null)
       const rowNodesRef = useRef(new Map())
       const activeRowRef = useRef(null)
       const highlightedNodeRef = useRef(null)
@@ -2030,7 +2039,7 @@ window.__ModuleLoader__.load({
 
       const compact = catalogIndex.count === 0
       // An empty or replaced directory can gain providers while the panel is open.
-      const pane = requestedPane === FAVORITES_PANE || (requestedPane === EFFORT_PANE && reasoning)
+      const pane = requestedPane === FAVORITES_PANE
         || catalogIndex.providerMetaById.get(requestedPane)?.models.length
         ? requestedPane
         : catalogIndex.providers.find(provider => provider.models.length)?.id
@@ -2046,7 +2055,11 @@ window.__ModuleLoader__.load({
 
       const normalizedQuery = normalize(query)
       const searching = normalizedQuery.length > 0
-      const effortPane = pane === EFFORT_PANE
+      const hasEfforts = reasoning?.efforts.length > 0
+      const effortPane = submenu && !wide && hasEfforts
+      const effortColumn = wide && hasEfforts
+      const showEffortRow = !wide && hasEfforts && !effortPane
+      const inEfforts = effortColumn && focusedEffort !== null
 
       /** The rows the results column shows, plus whether they carry provider headings. */
       const listed = useMemo(() => {
@@ -2140,19 +2153,27 @@ window.__ModuleLoader__.load({
       }, [catalogIndex, effortPane, favoriteKeys, normalizedQuery, pane, searching])
 
       const effortChoices = useMemo(() => {
-        if (reasoning === undefined) return EMPTY_ARRAY
+        if (!hasEfforts) return EMPTY_ARRAY
         const level = reasoning.efforts.find(option => option.id === reasoning.defaultEffort)
         const follow = level ? t('effort.followNamed', { level: level.name }) : t('effort.follow')
         return [
           { key: 'provider-default', effort: undefined, label: follow },
           ...reasoning.efforts.map(item => ({ key: `effort:${item.id}`, effort: item.id, label: item.name })),
         ]
-      }, [reasoning, t])
+      }, [hasEfforts, reasoning, t])
 
-      const showEffortRow = reasoning !== undefined && !effortPane
       const visibleCount = effortPane ? effortChoices.length : listed.rows.length
       const busy = state.status === 'selecting' || Boolean(state.pending)
       const initialLoading = !effortPane && state.status === 'loading' && groups.length === 0
+
+      // A catalog refresh can remove the focused option without emitting blur.
+      useLayoutEffect(() => {
+        if (!hasEfforts && submenu) setSubmenu(false)
+        if (focusedEffort !== null && (!effortListRef.current?.contains(document.activeElement) || busy)) {
+          setFocusedEffort(null)
+          searchRef.current?.focus({ preventScroll: true })
+        }
+      }, [busy, effortChoices, effortColumn, focusedEffort, hasEfforts, submenu])
 
       // Only virtualize large lists when real browser layout exists (never in jsdom).
       const shouldVirtualize = !effortPane && hasLayout && listed.rows.length > VIRTUAL_THRESHOLD
@@ -2312,16 +2333,20 @@ window.__ModuleLoader__.load({
       }
 
       function activateIndex(index, shortcut) {
-        if (!canActivate(index)) return
+        // Only the focused column advertises and handles the shared number chords.
+        const sideJump = inEfforts && shortcut !== undefined
+        if (sideJump) {
+          if (busy || index >= effortChoices.length) return
+        } else if (!canActivate(index)) return
         shortcut?.preventDefault()
         shortcut?.stopPropagation()
-        if (effortPane) chooseEffort(effortChoices[index].effort)
+        if (effortPane || sideJump) chooseEffort(effortChoices[index].effort)
         else chooseModel(listed.rows[index])
       }
 
       // Keep latest values in a ref so window listeners never churn while typing.
       const latestRef = useRef(null)
-      latestRef.current = { activateIndex, listed, syncVirtualRange }
+      latestRef.current = { activateIndex, listed, resetListScroll, syncVirtualRange }
 
       // Position panel directly via DOM styles (no React state double-render!)
       // and focus search input immediately once visible.
@@ -2336,9 +2361,10 @@ window.__ModuleLoader__.load({
           rafId = 0
           const rect = triggerRef.current?.getBoundingClientRect()
           if (rect === undefined) return
-          const width = panel.offsetWidth || PANEL_WIDTH
+          const width = panel.offsetWidth || (effortColumn ? PANEL_WIDTH + EFFORT_WIDTH : PANEL_WIDTH)
           const height = panel.offsetHeight || PANEL_MAX_HEIGHT
-          let left = rect.right - width
+          // Anchor the original two columns; only shift left if the extension hits the edge.
+          let left = rect.right - (effortColumn ? PANEL_WIDTH : width)
           let top = rect.top - 8 - height
           left = Math.min(Math.max(left, PANEL_MARGIN), window.innerWidth - width - PANEL_MARGIN)
           top = Math.min(Math.max(top, PANEL_MARGIN), window.innerHeight - height - PANEL_MARGIN)
@@ -2362,6 +2388,17 @@ window.__ModuleLoader__.load({
         }
 
         const onResize = () => {
+          const fits = fitsEffortColumn()
+          if (fits !== wide) {
+            const active = document.activeElement
+            if (effortPane || effortListRef.current?.contains(active) || active?.classList.contains('t3mp-effort-row')) {
+              searchRef.current?.focus({ preventScroll: true })
+            }
+            if (effortPane) latestRef.current.resetListScroll()
+            setSubmenu(false)
+          }
+          // The previous resize may still be queued when we cross back.
+          setWide(fits)
           rowMeasuredRef.current = false
           headMeasuredRef.current = false
           // A taller viewport can expose unmounted rows without firing a scroll event.
@@ -2372,7 +2409,7 @@ window.__ModuleLoader__.load({
 
         place()
         const target = searchRef.current ?? panel
-        target.focus({ preventScroll: true })
+        if (panel === document.activeElement || !panel.contains(document.activeElement)) target.focus({ preventScroll: true })
         const focusFrame = window.requestAnimationFrame(() => {
           if (!panel.contains(document.activeElement)) target.focus({ preventScroll: true })
         })
@@ -2393,7 +2430,7 @@ window.__ModuleLoader__.load({
           window.removeEventListener('scroll', onScroll, true)
           window.removeEventListener('resize', onResize)
         }
-      }, [compact, panelRef, triggerRef])
+      }, [compact, effortColumn, effortPane, panelRef, triggerRef, wide])
 
       // Reconcile virtual window whenever `virtualLayout` appears or resizes
       // (e.g. a background catalog refresh grows past VIRTUAL_THRESHOLD or
@@ -2405,7 +2442,7 @@ window.__ModuleLoader__.load({
         const maxScroll = Math.max(0, virtualLayout.totalHeight + LIST_PADDING_Y * 2 - viewH)
         if (listEl.scrollTop > maxScroll) listEl.scrollTop = maxScroll
         syncVirtualRange(listEl.scrollTop, viewH, -1, true)
-      }, [syncVirtualRange, virtualLayout])
+      }, [showEffortRow, syncVirtualRange, virtualLayout])
 
       // Index mounted row DOM elements when the rendered list changes; measure
       // actual fractional row/head heights at most once per mount (or resize).
@@ -2622,6 +2659,27 @@ window.__ModuleLoader__.load({
           close(true)
           return
         }
+        const side = effortListRef.current
+        if (side?.contains(event.target)) {
+          if (event.key === 'ArrowLeft') {
+            event.preventDefault()
+            searchRef.current?.focus({ preventScroll: true })
+          } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+            event.preventDefault()
+            const row = rowButton(event.target)
+            if (!row) return
+            const next = event.key === 'ArrowDown'
+              ? row.nextElementSibling ?? side.firstElementChild
+              : row.previousElementSibling ?? side.lastElementChild
+            next.focus()
+          }
+          return
+        }
+        if (side && event.key === 'ArrowRight' && listRef.current.contains(event.target)) {
+          event.preventDefault()
+          side.querySelector('button[tabindex="0"]')?.focus()
+          return
+        }
         if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
           const active = document.activeElement
           if (active instanceof HTMLButtonElement && active.dataset.t3mpRail !== undefined) return
@@ -2640,6 +2698,7 @@ window.__ModuleLoader__.load({
 
       const railSelect = useCallback((id) => {
         resetListScroll()
+        setSubmenu(false)
         setPane(id)
         setQuery('')
         searchRef.current?.focus({ preventScroll: true })
@@ -2664,10 +2723,12 @@ window.__ModuleLoader__.load({
         if (composing(event.nativeEvent)) return
         if (event.key === 'ArrowRight' && emptyQuery) {
           event.preventDefault()
-          railRef.current?.querySelector('button')?.focus()
+          const side = effortListRef.current
+          if (side) side.querySelector('button[tabindex="0"]')?.focus()
+          else railRef.current?.querySelector('button')?.focus()
           return
         }
-        if (event.key === 'Tab' && event.shiftKey && !searching) {
+        if ((event.key === 'ArrowLeft' && emptyQuery) || (event.key === 'Tab' && event.shiftKey && !searching)) {
           event.preventDefault()
           railRef.current?.querySelector('button')?.focus()
         }
@@ -2683,12 +2744,12 @@ window.__ModuleLoader__.load({
       const stopMouseDown = useCallback((event) => { event.stopPropagation() }, [])
       const openEffortPane = useCallback(() => {
         resetListScroll()
-        setPane(EFFORT_PANE)
+        setSubmenu(true)
         searchRef.current?.focus({ preventScroll: true })
       }, [resetListScroll])
       const backToModels = useCallback(() => {
         resetListScroll()
-        setPane(FAVORITES_PANE)
+        setSubmenu(false)
         searchRef.current?.focus({ preventScroll: true })
       }, [resetListScroll])
 
@@ -2722,19 +2783,28 @@ window.__ModuleLoader__.load({
           initials: meta?.initials,
           unavailableText,
           favLabel: isFavorite ? favRemoveText : favAddText,
-          shortcutTitle: index < JUMP_COUNT ? shortcutTitles[index] : undefined,
+          shortcutTitle: !inEfforts && index < JUMP_COUNT ? shortcutTitles[index] : undefined,
         })
       }
 
-      let resultNodes
-      if (effortPane) {
-        resultNodes = effortChoices.map((choice, index) => h(EffortRow, {
+      const effortRows = useMemo(() => {
+        const selected = effortChoices.findIndex(choice => choice.effort === current?.reasoningEffort)
+        const tabKey = focusedEffort ?? effortChoices[Math.max(0, selected)]?.key
+        return effortChoices.map((choice, index) => h(EffortRow, {
           key: choice.key,
           choice,
           index,
-          isSelected: current?.reasoningEffort === choice.effort,
+          isSelected: index === selected,
+          tabStop: effortColumn && choice.key === tabKey,
+          shortcuts: !effortColumn || inEfforts,
           disabled: busy,
+          onChoose: effortColumn ? chooseEffort : undefined,
         }))
+      }, [busy, chooseEffort, current, effortChoices, effortColumn, focusedEffort, inEfforts])
+
+      let resultNodes
+      if (effortPane) {
+        resultNodes = effortRows
       } else if (virtualLayout !== null) {
         const count = virtualLayout.count
         const minWindow = Math.min(count, Math.ceil(DEFAULT_VIEWPORT_HEIGHT / (metrics.rowHeight + ROW_GAP)) + VIRTUAL_OVERSCAN)
@@ -2821,7 +2891,7 @@ window.__ModuleLoader__.load({
         'aria-orientation': 'vertical',
         onKeyDown: onRailKeyDown,
       },
-        h('div', { className: 't3mp-rail-inner' },
+        h('div', { className: 't3mp-rail-header' },
           h(Button, {
             size: 'sm',
             'data-t3mp-rail': 'favorites',
@@ -2833,6 +2903,8 @@ window.__ModuleLoader__.load({
             onClick: () => { railSelect(FAVORITES_PANE) },
           }, RAIL_STAR_EL),
           h('div', { className: 't3mp-rail-divider' }),
+        ),
+        h('div', { className: 't3mp-rail-inner' },
           catalogIndex.providers.map(provider => h(Button, {
             key: provider.id, size: 'sm', tabIndex: -1,
             'data-t3mp-rail': provider.id,
@@ -2937,7 +3009,7 @@ window.__ModuleLoader__.load({
 
       return h(MenuSurface, {
         ref: panelRef,
-        className: compact ? 't3mp-panel t3mp-compact' : 't3mp-panel',
+        className: compact ? 't3mp-panel t3mp-compact' : effortColumn ? 't3mp-panel t3mp-wide' : 't3mp-panel',
         tabIndex: -1,
         role: 'dialog',
         'aria-label': effortPane ? effortContext ?? t('effort.row') : t('panel.aria'),
@@ -2966,6 +3038,16 @@ window.__ModuleLoader__.load({
           ),
           effortRow,
         ),
+        effortColumn ? h('div', { className: 't3mp-effort-column' },
+          h('div', { className: 't3mp-effort-title' }, t('effort.title')),
+          h('div', {
+            ref: effortListRef,
+            className: 't3mp-list scrollable', role: 'menu', 'aria-label': effortContext,
+            onFocus: event => setFocusedEffort(effortChoices[event.target.dataset.t3mpIndex]?.key ?? null),
+            onBlur: () => setFocusedEffort(null),
+            onMouseDown: onListMouseDown,
+          }, effortRows),
+        ) : null,
       )
     }
 
@@ -3291,11 +3373,12 @@ window.__ModuleLoader__.load({
 .t3mp-setup { padding: 6px 12px; font-size: 13px; line-height: 1.6; color: var(--dsw-alias-label-secondary); }
 .t3mp-setup strong { display: block; color: var(--dsw-alias-label-primary); font-size: 14px; font-weight: 600; }
 
-.t3mp-rail { width: 52px; flex: 0 0 52px; overflow: hidden; contain: layout style paint; background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 55%, transparent); }
-.t3mp-rail-inner {
+.t3mp-rail { display: flex; flex-direction: column; width: 52px; flex: 0 0 52px; overflow: hidden; contain: layout style paint; background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 55%, transparent); }
+.t3mp-rail-header, .t3mp-rail-inner {
   box-sizing: border-box; display: flex; flex-direction: column; align-items: center; gap: 2px;
-  padding: 8px; height: 100%; overflow-y: auto; scrollbar-width: none;
 }
+.t3mp-rail-header { flex: none; padding: 8px 8px 6px; }
+.t3mp-rail-inner { flex: 1; min-height: 0; padding: 0 8px 8px; overflow-y: auto; scrollbar-width: none; overscroll-behavior-y: contain; }
 .t3mp-rail-inner::-webkit-scrollbar { display: none; }
 .t3mp-rail .t3mp-rail-button {
   position: relative; width: 34px; height: 34px; flex: none; padding: 0;
@@ -3304,10 +3387,10 @@ window.__ModuleLoader__.load({
   content: ''; position: absolute; right: -9px; top: 50%; width: 3px; height: 20px;
   transform: translateY(-50%); border-radius: 999px 0 0 999px; background: var(--dsw-alias-brand-primary);
 }
-.t3mp-rail-divider { flex: none; align-self: stretch; height: 1px; margin: 0 2px 4px; background: var(--dsw-alias-border-l1); }
+.t3mp-rail-divider { flex: none; align-self: stretch; height: 1px; margin: 0 2px; background: var(--dsw-alias-border-l1); }
 .t3mp-rail-icon { color: var(--dsw-alias-label-primary); }
 
-.t3mp-main { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; overflow: hidden; background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 40%, transparent); }
+.t3mp-main, .t3mp-effort-column { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; overflow: hidden; background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 40%, transparent); }
 .t3mp-main-full { border-left: none; }
 .t3mp-rail + .t3mp-main { border-left: 1px solid var(--dsw-alias-border-l1); }
 
@@ -3447,6 +3530,20 @@ window.__ModuleLoader__.load({
 }
 .t3mp-model-row .t3mp-star-on { color: #eab308; }
 .t3mp-list :is(.t3mp-row, .t3mp-star):focus-visible { outline: 2px solid var(--dsw-alias-brand-primary); outline-offset: -2px; }
+
+.t3mp-panel.t3mp-wide { width: ${PANEL_WIDTH + EFFORT_WIDTH}px; }
+.t3mp-effort-column { box-sizing: border-box; flex: 0 0 ${EFFORT_WIDTH}px; border-left: 1px solid var(--dsw-alias-border-l1); }
+.t3mp-effort-title {
+  display: flex; align-items: center; flex: 0 0 34px; margin: 8px 16px 0;
+  font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-secondary);
+}
+.t3mp-effort-column .t3mp-list { padding-inline: 8px; scrollbar-gutter: auto; }
+.t3mp-effort-column .t3mp-row { padding-inline: 8px; gap: 4px; }
+.t3mp-effort-column .t3mp-row-name {
+  white-space: normal; line-height: 16px; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+}
+.t3mp-effort-column .t3mp-row:not(:disabled):hover { background: var(--dsw-alias-interactive-bg-hover); }
 
 .t3mp-panel .t3mp-effort-row {
   flex: none; height: 36px; gap: 8px; padding-inline: 21px 25px; border-radius: 0;
