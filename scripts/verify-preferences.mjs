@@ -1650,6 +1650,64 @@ test('closing the last settings view invalidates pending writes and does not lea
   assert.ok(ui.doc.querySelector('[data-t3mp-provider]'))
 })
 
+test('manual refresh confirms inside the same button and restarts the feedback timer', async t => {
+  const tick = wakeClock(t)
+  const ui = await mount(t, sessions(host()))
+  await ui.settings()
+  const button = ui.doc.querySelector('[data-t3mp-refresh]')
+  const cache = button.closest('section')
+  assert.equal(button.textContent, 'Refresh now')
+  await ui.click(button)
+  assert.equal(cache.childElementCount, 1, 'success must not insert a row above search')
+  assert.equal(button.textContent, 'Refreshed')
+  assert.equal(button.getAttribute('aria-label'), 'Refresh now')
+  assert.ok(!button.disabled)
+  await tick(ui, 1000)
+  await ui.settings('page', 'zh')
+  assert.equal(button.textContent, '已刷新')
+  assert.equal(button.getAttribute('aria-label'), '立即刷新')
+  await ui.click(button)
+  await tick(ui, 1000)
+  assert.equal(button.textContent, '已刷新', 'the first timeout cannot clear a later success')
+  await tick(ui, 1000)
+  assert.equal(button.textContent, '立即刷新')
+  assert.equal(cache.childElementCount, 1)
+})
+
+test('a background recovery cannot confirm a failed or superseded manual refresh', async t => {
+  const tick = wakeClock(t)
+  const warnings = captureWarnings(t)
+  const delayed = Promise.withResolvers()
+  const value = { groups, routableProviders: [A.provider], failures: [] }
+  let reads = 0
+  const ui = await mount(t, sessions(host()), [], undefined, async () => {
+    reads++
+    if (reads === 2) return { ok: false }
+    if (reads === 4) return delayed.promise
+    return { ok: true, value }
+  })
+  await ui.settings()
+  const button = ui.doc.querySelector('[data-t3mp-refresh]')
+  await ui.click(button)
+  await tick(ui, 3000)
+  assert.equal(button.textContent, 'Refresh now')
+  assert.match(ui.doc.querySelector('[role=alert]')?.textContent ?? '', /Refresh failed/)
+  assert.equal(warnings.length, 1)
+  await signal(ui, 'online')
+  await tick(ui, 500)
+  assert.equal(reads, 3)
+  assert.ok(!ui.doc.querySelector('[role=alert]'))
+  assert.equal(button.textContent, 'Refresh now')
+  await ui.click(button)
+  assert.equal(button.textContent, 'Refreshing…')
+  await signal(ui, 'online')
+  await tick(ui, 500)
+  assert.equal(reads, 5)
+  assert.equal(button.textContent, 'Refresh now')
+  await ui.act(async () => delayed.resolve({ ok: true, value }))
+  assert.equal(button.textContent, 'Refresh now')
+})
+
 test('manual refresh distinguishes an incomplete shared reply from a successful empty catalog', async t => {
   const warnings = captureWarnings(t)
   const h = host(A)
@@ -1674,7 +1732,8 @@ test('manual refresh distinguishes an incomplete shared reply from a successful 
   await ui.click(refresh)
   assert.ok(!ui.doc.querySelector('[data-t3mp-preference]'))
   assert.ok(!ui.doc.querySelector('[data-t3mp-provider]'))
-  assert.match(ui.doc.querySelector('[role=status]').textContent, /refreshed/)
+  assert.equal(refresh.textContent, 'Refreshed')
+  assert.ok(!ui.doc.querySelector('[role=alert]'))
   assert.equal(warnings.length, 1)
 })
 

@@ -101,6 +101,7 @@ window.__ModuleLoader__.load({
     ].flatMap(([icon, ...aliases]) => [icon, ...aliases].map(alias => [alias, icon])))
 
     const INITIAL_LOADING_DELAY_MS = 200
+    const REFRESH_FEEDBACK_MS = 1800
 
     /** Number of models reachable through the jump chord (Cmd/Ctrl+1..9). */
     const JUMP_COUNT = 9
@@ -146,7 +147,7 @@ window.__ModuleLoader__.load({
       'settings.refreshing': 'Refreshing…',
       'settings.failed': 'Refresh failed. Try again later.',
       'settings.busy': 'Wait for model selection to finish.',
-      'settings.updated': 'Model list refreshed.',
+      'settings.updated': 'Refreshed',
       'settings.storage': 'Could not save changes in this browser.',
       'trigger.fallback': 'Select model',
       'trigger.aria': 'Select model, current {model}',
@@ -224,7 +225,7 @@ window.__ModuleLoader__.load({
       'settings.refreshing': '正在刷新…',
       'settings.failed': '刷新失败，请稍后重试。',
       'settings.busy': '请等待模型切换完成。',
-      'settings.updated': '模型列表已刷新。',
+      'settings.updated': '已刷新',
       'settings.storage': '无法在此浏览器保存更改。',
       'trigger.fallback': '选择模型',
       'trigger.aria': '选择模型，当前 {model}',
@@ -947,7 +948,7 @@ window.__ModuleLoader__.load({
         const request = { pending: true }
         latest = request
         outstanding++
-        update({ phase: 'loading' })
+        update({ phase: 'loading', requestId: Symbol() })
         const routes = read(shared, fresh).then(result => {
           if (!result || latest !== request) return false
           // Only older availability RPCs may return routes without a catalog.
@@ -1066,6 +1067,12 @@ window.__ModuleLoader__.load({
         recover,
         settings: {
           getSnapshot: () => settings,
+          refresh() {
+            // load publishes the new request synchronously, before awaiting the catalog.
+            const previous = settings.requestId
+            void load(undefined, true)
+            return settings.requestId === previous ? null : settings.requestId
+          },
           isCurrentProvider(id) {
             for (const entry of mounted.keys()) {
               if (entry.store.getSnapshot().current?.provider === id) return true
@@ -1132,6 +1139,7 @@ window.__ModuleLoader__.load({
     const SEARCH_ICON_EL = h(IconSearchOutlineRegular, { size: 16 })
     const CHANGE_ICON_EL = h(IconUploadOutlineRegular, { size: 16 })
     const REFRESH_ICON_EL = h(IconRefreshOutlineRegular, { size: 16 })
+    const REFRESHED_ICON_EL = h(IconCheckOutlineRegular, { size: 16, 'aria-hidden': true })
     const CHEVRON_CLOSED_EL = h(IconChevronDownOutlineRegular, { className: 't3mp-chevron' })
     const CHEVRON_OPEN_EL = h(IconChevronDownOutlineRegular, { className: 't3mp-chevron t3mp-chevron-open' })
     const EFFORT_CHEVRON_EL = h(IconChevronRightOutlineRegular, { className: 't3mp-effort-chevron' })
@@ -1691,18 +1699,23 @@ window.__ModuleLoader__.load({
     }
 
     function Preferences({ t, routable, providerIcons, providerBrands, favorites }) {
-      const { minutes, phase, groups, failures } = useSnapshot(routable.settings)
+      const { minutes, phase, requestId, groups, failures } = useSnapshot(routable.settings)
       const saved = useSnapshot(favorites)
       const other = failures.filter(({ id }) => !routable.settings.isCurrentProvider(id)
         && !relatedProvider(id, routable.getSnapshot(), getCatalogIndex(groups), saved))
       const [storageError, setStorageError] = useState(false)
-      const [manual, setManual] = useState(false)
+      const [manualRequest, setManualRequest] = useState(null)
       useEffect(() => { void routable.load() }, [routable])
       const loading = phase === 'loading'
+      const refreshed = phase === 'ready' && manualRequest === requestId
+      useEffect(() => {
+        if (!refreshed) return
+        const timer = window.setTimeout(() => setManualRequest(null), REFRESH_FEEDBACK_MS)
+        return () => window.clearTimeout(timer)
+      }, [refreshed, manualRequest])
       const refresh = () => {
-        setManual(true)
         setStorageError(false)
-        void routable.load(undefined, true)
+        setManualRequest(routable.settings.refresh())
       }
       const problem = storageError ? 'storage' : phase === 'failed' || phase === 'busy' ? phase : null
       return h('div', { className: 't3mp-settings' },
@@ -1712,17 +1725,18 @@ window.__ModuleLoader__.load({
             h(CacheDurationMenu, {
               t, minutes,
               onChange: next => {
-                setManual(false)
+                setManualRequest(null)
                 setStorageError(!routable.settings.setMinutes(next))
               },
             }),
             h(Button, {
-              size: 'sm', variant: 'outline', icon: REFRESH_ICON_EL, 'data-t3mp-refresh': '', disabled: loading,
-              onClick: refresh,
-            }, t(loading ? 'settings.refreshing' : 'settings.refresh')),
+              size: 'sm', variant: 'outline', 'data-t3mp-refresh': '', disabled: loading,
+              icon: refreshed ? REFRESHED_ICON_EL : REFRESH_ICON_EL,
+              'aria-label': t('settings.refresh'), 'aria-busy': loading, onClick: refresh,
+            }, h('span', { 'aria-live': 'polite' },
+              t(loading ? 'settings.refreshing' : refreshed ? 'settings.updated' : 'settings.refresh'))),
           ),
-          problem ? h('div', { role: 'alert' }, t(`settings.${problem}`))
-            : manual && phase === 'ready' ? h('div', { role: 'status' }, t('settings.updated')) : null,
+          problem ? h('div', { role: 'alert' }, t(`settings.${problem}`)) : null,
           other.length ? h('details', { className: 't3mp-details' },
             h('summary', null, t('status.details')),
             other.map(failure => h('div', { key: failure.id }, t('warning.groupLoad', failure))),
@@ -3484,6 +3498,7 @@ window.__ModuleLoader__.load({
 .t3mp-settings :is([data-t3mp-ttl], [data-t3mp-refresh], [data-t3mp-icon-change], [data-t3mp-saved-only]) {
   box-sizing: border-box; flex: none; width: var(--t3mp-action-width); height: 34px; padding-inline: 0; font-size: 13px;
 }
+.t3mp-settings [data-t3mp-refresh] { white-space: nowrap; }
 .t3mp-settings [data-t3mp-saved-only] { display: flex; align-items: center; }
 .t3mp-settings [data-t3mp-ttl] {
   justify-content: space-between; padding-inline: 11px 8px; border-radius: 16px; font: inherit;
