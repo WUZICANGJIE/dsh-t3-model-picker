@@ -1890,6 +1890,12 @@ window.__ModuleLoader__.load({
       if (row.nextElementSibling?.classList.contains('t3mp-star')) row.nextElementSibling.tabIndex = index
     }
 
+    function unavailableBadge(label) {
+      return h(Tag, { className: 't3mp-badge', tone: 'warning' },
+        h('span', null, label), h(IconWarningOutlineRegular, { size: 14 }),
+      )
+    }
+
     const ModelRow = memo(function ModelRow({
       row, index, isFavorite, isSelected, unavailable, disabled,
       image, builtin, accentStyle, initials, unavailableText, favLabel, shortcutTitle,
@@ -1903,6 +1909,7 @@ window.__ModuleLoader__.load({
         h(Button, {
           size: 'sm', role: 'menuitemradio', tabIndex: -1,
           'aria-label': ariaLabel, 'aria-keyshortcuts': JUMP_SHORTCUTS[index],
+          title: unavailable ? ariaLabel : undefined,
           'aria-checked': isSelected,
           'aria-disabled': disabled || undefined,
           'data-t3mp-row': '',
@@ -1921,7 +1928,7 @@ window.__ModuleLoader__.load({
               initials,
             }),
             h('span', { className: 't3mp-row-name' }, name),
-            unavailable ? h(Tag, { className: 't3mp-badge', tone: 'warning' }, unavailableText) : null,
+            unavailable ? unavailableBadge(unavailableText) : null,
           ),
           isSelected ? ROW_CHECK_EL : null,
           shortcutTitle ? h('span', { title: shortcutTitle }, JUMP_HINTS[index]) : null,
@@ -3025,6 +3032,7 @@ window.__ModuleLoader__.load({
         ? t('effort.forModel', { model: `${currentEntry.providerName} / ${modelLabel}` })
         : undefined
       const triggerLabel = effortLabel === undefined ? modelLabel : `${modelLabel} · ${effortLabel}`
+      const warning = triggerUnavailable && currentEntry !== null ? t('badge.unavailable') : ''
       const triggerAria = currentEntry === null
         ? modelLabel
         : effortLabel === undefined
@@ -3173,11 +3181,11 @@ window.__ModuleLoader__.load({
         h(Button, {
           ref: triggerRef, size: 'sm',
           className: 't3mp-trigger',
-          'aria-label': triggerAria,
+          'aria-label': warning ? `${triggerAria} · ${warning}` : triggerAria,
           'aria-haspopup': 'dialog',
           'aria-keyshortcuts': IS_COMMAND_PLATFORM ? 'Meta+Shift+M' : 'Control+Shift+M',
           'aria-expanded': open,
-          title: `${triggerLabel} · ${TOGGLE_LABEL}`,
+          title: `${triggerLabel}${warning ? ` · ${warning}` : ''} · ${TOGGLE_LABEL}`,
           disabled: locked,
           onClick: toggle,
         },
@@ -3192,9 +3200,7 @@ window.__ModuleLoader__.load({
             })
             : null,
           h('span', { className: 't3mp-trigger-label' }, modelLabel),
-          triggerUnavailable && currentEntry !== null
-            ? h(Tag, { className: 't3mp-badge', tone: 'warning' }, t('badge.unavailable'))
-            : null,
+          warning ? unavailableBadge(warning) : null,
           open ? CHEVRON_OPEN_EL : CHEVRON_CLOSED_EL,
         ),
         open ? ReactDOM.createPortal(
@@ -3254,6 +3260,17 @@ window.__ModuleLoader__.load({
 .t3mp-chevron-open { transform: rotate(180deg); }
 
 .t3mp-badge { flex: none; }
+.t3mp-badge > svg { display: none; }
+/* The trigger gets 45% of the composer; the portaled list follows the viewport.
+   Keep the model name and checkmark clear of the localized warning. */
+@container (max-width: 380px) {
+  .t3mp-trigger .t3mp-badge > span { display: none; }
+  .t3mp-trigger .t3mp-badge > svg { display: block; }
+}
+@media (max-width: 360px) {
+  .t3mp-row-title .t3mp-badge > span { display: none; }
+  .t3mp-row-title .t3mp-badge > svg { display: block; }
+}
 
 .t3mp-panel[role=dialog] {
   position: fixed; left: 0; top: 0; visibility: hidden; z-index: 1100; display: flex; flex-direction: row;

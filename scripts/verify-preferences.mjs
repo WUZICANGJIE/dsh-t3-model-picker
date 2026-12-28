@@ -1577,6 +1577,20 @@ test('availability warnings never echo remote codes or messages and keep the las
   ])
 })
 
+test('unavailable models retain their name and status when the badge collapses to an icon', async t => {
+  const ui = await mount(t, sessions(host(A)), [], undefined, async () => routes([]))
+  await ui.open()
+  await ui.click(ui.rail(A.provider))
+  const row = ui.doc.querySelector('[data-t3mp-row][aria-checked=true]')
+  for (const button of [ui.triggers()[0], row]) {
+    assert.match(button.getAttribute('aria-label'), /Twin model.*Unavailable/)
+    assert.match(button.title, /Unavailable/)
+    const badge = button.querySelector('.t3mp-badge')
+    assert.equal(badge.textContent, 'Unavailable')
+    assert.ok(badge.querySelector('svg'), 'compact warning remains visible without the text')
+  }
+})
+
 test('availability badges keep the last answer until a new one arrives', async t => {
   const h = host(A)
   const { promise, resolve } = Promise.withResolvers()
