@@ -59,8 +59,8 @@ function host(current = A) {
   return { directory, calls, next: fn => replies.push(fn) }
 }
 
-async function mount(t, hosts, storage, fetch, modelCatalog, models, options) {
-  const page = await boot({ directoryFor: id => hosts.get(id).directory, storage, fetch, modelCatalog, models, ...options })
+async function mount(t, hosts, storage, fetch, options) {
+  const page = await boot({ directoryFor: id => hosts.get(id).directory, storage, fetch, ...options })
   let disposed = false
   const dispose = async () => {
     if (disposed) return
@@ -109,7 +109,7 @@ async function mount(t, hosts, storage, fetch, modelCatalog, models, options) {
   const reload = async () => {
     const storage = Object.entries(page.window.localStorage)
     await dispose()
-    return mount(t, hosts, storage, fetch, modelCatalog, models, options)
+    return mount(t, hosts, storage, fetch, options)
   }
   return { ...page, doc, open, rail, model, effort, effortChoice, expectSwitch, reload }
 }
@@ -224,7 +224,7 @@ test('picker ignores fractional trigger jitter but tracks movement and viewport 
 
 test('plain models keep the effort slot stable without adding keyboard targets', async t => {
   const h = host(A)
-  const ui = await mount(t, sessions(h), [], undefined, undefined, undefined, { locale: 'zh' })
+  const ui = await mount(t, sessions(h), [], undefined, { locale: 'zh' })
   await ui.open()
   const column = ui.doc.querySelector('.t3mp-effort-column')
   const panel = ui.doc.querySelector('.t3mp-panel')
@@ -408,7 +408,7 @@ test('dismissed selections cannot steal outside focus or close a newly opened pi
 for (const [platform, modifier] of [['Linux', 'ctrlKey'], ['MacIntel', 'metaKey']]) {
   test(`${platform} number jumps close on adjustable models, including the current one`, async t => {
     const h = host(PLAIN)
-    const ui = await mount(t, sessions(h), [], undefined, undefined, undefined, { platform })
+    const ui = await mount(t, sessions(h), [], undefined, { platform })
     for (const route of [A, TWIN]) {
       await ui.model(route)
       assert.equal(ui.panels(), 1)
@@ -726,17 +726,20 @@ for (const [name, reply, warning] of [
   })
 }
 
-test('model warnings keep directory failures and selection refusals private even with a broken console', async t => {
+test('model warnings keep catalog failures and selection refusals private even with a broken console', async t => {
   const lines = captureWarnings(t, true)
   const h = host(A)
-  h.directory.load = async () => { throw new Error('private directory') }
+  const resolver = {
+    async readCatalog() { throw new Error('private directory') },
+    async refreshCatalog() {},
+  }
   h.next(() => ({ ok: false, error: { code: 'private/code', message: 'private\nBearer secret' } }))
-  const ui = await mount(t, sessions(h))
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   await ui.model(B)
   assert.equal(ui.panels(), 1)
   assert.match(ui.doc.querySelector('.t3mp-toast').textContent, /Model selection failed/)
   assert.deepEqual(lines, [
-    ['[t3-model-picker] purpose=models stage=load code=failed'],
+    ['[t3-model-picker] purpose=availability stage=catalog code=failed'],
     ['[t3-model-picker] purpose=models stage=select code=refused'],
   ])
 })
@@ -910,16 +913,21 @@ for (const dismissEarly of [false, true]) {
   test(`Escape closes the empty picker ${dismissEarly ? 'during' : 'after'} retry`, async t => {
     const h = host(A)
     h.directory.publish({ groups: [], routable: false, failures: [optionalFailure] })
-    const ui = await mount(t, sessions(h))
+    const pending = Promise.withResolvers()
+    const resolver = {
+      async readCatalog() {
+        return { status: 'ready', value: { groups: [], failures: [optionalFailure], routableProviders: [] }, error: null }
+      },
+      async refreshCatalog() {
+        h.directory.publish({ status: 'loading' })
+        await pending.promise
+        h.directory.publish({ status: 'ready' })
+      },
+    }
+    const ui = await mount(t, sessions(h), [], undefined, { resolver })
     await ui.open()
     // Let the initial focus frame finish before activating Retry.
     await new Promise(resolve => ui.window.requestAnimationFrame(resolve))
-    const pending = Promise.withResolvers()
-    h.directory.load = async () => {
-      h.directory.publish({ status: 'loading' })
-      await pending.promise
-      h.directory.publish({ status: 'ready' })
-    }
     const panel = ui.doc.querySelector('.t3mp-panel')
     const retry = panel.querySelector('.t3mp-setup .t3mp-retry')
     // jsdom does not perform Tab or the default button activation for Enter.
@@ -1006,23 +1014,30 @@ test('missing default opens a populated provider; favorites and search have dist
 
 test('related failures and actionable retries stay in the picker without unrelated diagnostics', async t => {
   const h = host(A)
-  let reads = 0
+  let reads = 0, refreshes = 0
   const currentFailure = { ...optionalFailure, id: A.provider, name: 'Current' }
   const activeFailure = { ...optionalFailure, id: B.provider, name: 'Active' }
   h.directory.publish({ failures: [optionalFailure, currentFailure, activeFailure] })
-  h.directory.load = async () => { reads++ }
-  const ui = await mount(t, sessions(h))
+  const resolver = {
+    async readCatalog() {
+      reads++
+      const snap = h.directory.store.getSnapshot()
+      return { status: 'ready', value: { groups: snap.groups, failures: snap.failures, routableProviders: [A.provider, B.provider] }, error: null }
+    },
+    async refreshCatalog() { refreshes++ },
+  }
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   await ui.open()
   const warnings = [...ui.doc.querySelectorAll('.t3mp-warning')].map(node => node.textContent)
   assert.deepEqual(warnings, ['Current failed to load: Unstructured messageRetry', 'Active failed to load: Unstructured messageRetry'])
   assert.ok(!ui.doc.querySelector('.t3mp-panel details'))
   await ui.click(ui.doc.querySelector('.t3mp-warning .t3mp-retry'))
-  assert.equal(reads, 2)
+  assert.deepEqual([reads, refreshes], [2, 1])
   await ui.act(async () => h.directory.publish({ groups: [], failures: [], status: 'error', error: 'offline' }))
   assert.match(ui.doc.querySelector('.t3mp-error').textContent, /offline/)
   assert.ok(!ui.doc.querySelector('.t3mp-setup'))
   await ui.click(ui.doc.querySelector('.t3mp-error .t3mp-retry'))
-  assert.equal(reads, 3)
+  assert.deepEqual([reads, refreshes], [3, 2])
 })
 
 test('cache settings disclose unrelated provider failures and retry only on request', async t => {
@@ -1034,10 +1049,14 @@ test('cache settings disclose unrelated provider failures and retry only on requ
   h.directory.publish({ failures })
   const value = { groups, failures, routableProviders: ['routable'] }
   const pending = Promise.withResolvers()
-  let reads = 0
+  let reads = 0, state = { status: 'ready', value, error: null }
+  const resolver = {
+    async readCatalog() { reads++; return state },
+    async refreshCatalog() { state = await pending.promise },
+  }
   const ui = await mount(t, sessions(h), [
     ['dsh.t3-model-picker.favorites.v1', JSON.stringify([favorite])],
-  ], undefined, async () => ++reads === 1 ? { ok: true, value } : pending.promise)
+  ], undefined, { resolver })
   await ui.open()
   await ui.settings()
   const panel = ui.doc.querySelector('.t3mp-panel')
@@ -1060,13 +1079,46 @@ test('cache settings disclose unrelated provider failures and retry only on requ
   await ui.click(retry)
   assert.ok(retry.disabled && cache.querySelector('[data-t3mp-refresh]').disabled)
   await ui.click(retry)
-  assert.equal(reads, 2)
-  await ui.act(async () => pending.resolve({ ok: true, value: { ...value, failures: [] } }))
+  assert.equal(reads, 1)
+  await ui.act(async () => pending.resolve({ status: 'ready', value: { ...value, failures: [] }, error: null }))
   assert.ok(!cache.querySelector('details'))
   assert.equal(reads, 2)
 })
 
-const routes = providers => ({ ok: true, value: { routableProviders: providers } })
+const readyCatalog = (providers, catalogGroups = groups, failures = []) => ({
+  status: 'ready',
+  value: { groups: catalogGroups, failures, routableProviders: providers },
+  error: null,
+})
+
+test('an external ready catalog restores favorites and settings without a new discovery', async t => {
+  const h = host(A)
+  let state = readyCatalog([A.provider], [groups[0]])
+  let refreshes = 0
+  const listeners = new Set()
+  const resolver = {
+    catalogState: {
+      getSnapshot: () => state,
+      subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) },
+    },
+    async readCatalog() { return state },
+    async refreshCatalog() { refreshes++ },
+  }
+  const ui = await mount(t, sessions(h), [['dsh.t3-model-picker.favorites.v1', JSON.stringify([B])]], undefined, { resolver })
+  await ui.settings()
+  await ui.open()
+  const favorite = () => ui.doc.querySelector('button[data-t3mp-row]')
+  assert.equal(favorite().disabled, true)
+  const extra = { id: 'New', name: 'New', models: [{ id: 'extra', name: 'Extra' }] }
+  await ui.act(async () => {
+    state = readyCatalog([A.provider, B.provider, extra.id], [...groups, extra])
+    h.directory.publish(state.value)
+    for (const fn of listeners) fn()
+  })
+  assert.equal(favorite().disabled, false)
+  assert.ok(ui.doc.querySelector('[data-t3mp-provider="New"]'))
+  assert.equal(refreshes, 0)
+})
 
 function wakeClock(t) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout', 'setInterval'], now: 100000 })
@@ -1087,19 +1139,22 @@ test('TTL expires a shared ready catalog from the original read, never polls clo
   const delayed = Promise.withResolvers()
   let refreshes = 0, pending
   let cached = { groups, routableProviders: [A.provider], failures: [] }
-  const shared = h.directory.catalog = {
-    load: () => pending ?? Promise.resolve(cached),
-    refresh() {
+  const resolver = {
+    async readCatalog() {
+      const value = await (pending ?? Promise.resolve(cached))
+      return { status: 'ready', value, error: null }
+    },
+    async refreshCatalog() {
       refreshes++
       pending = delayed.promise.then(value => {
         pending = undefined
         h.directory.publish(value)
         return cached = value
       })
+      await pending
     },
   }
-  h.directory.load = () => shared.load()
-  const ui = await mount(t, sessions(h))
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   const close = () => ui.click(ui.triggers()[0])
   await ui.open()
   await close()
@@ -1142,7 +1197,7 @@ test('TTL uses 0.4 public refresh/read, rejects an error with a retained value, 
       }
     },
   }
-  const ui = await mount(t, sessions(h), [], undefined, undefined, undefined, { resolver })
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   await ui.open()
   assert.deepEqual([reads, privateReads], [1, 0])
   await advance(tick, ui, 300000)
@@ -1183,7 +1238,7 @@ test('bundle settings without a session: localized TTL, persisted choice and one
     },
     async refreshCatalog() { refreshes++; await pending.promise },
   }
-  let ui = await mount(t, sessions(host()), [], undefined, undefined, undefined, { resolver })
+  let ui = await mount(t, sessions(host()), [], undefined, { resolver })
   assert.equal(ui.settingsKey, '@wuzicangjie/dsh-t3-model-picker')
   await ui.render(0)
   await ui.settings('summary')
@@ -1219,11 +1274,11 @@ function providerToggle(ui, id) {
 test('TTL menu focuses the checked duration and never commits navigation or re-selection', async t => {
   const key = 'dsh.t3-model-picker.catalog-ttl.v1'
   let reads = 0
-  const catalog = async () => {
-    reads++
-    return { ok: true, value: { groups, routableProviders: [A.provider], failures: [] } }
+  const resolver = {
+    async readCatalog() { reads++; return readyCatalog([A.provider]) },
+    async refreshCatalog() {},
   }
-  const ui = await mount(t, sessions(host()), [[key, '15']], undefined, catalog)
+  const ui = await mount(t, sessions(host()), [[key, '15']], undefined, { resolver })
   const writes = t.mock.method(ui.window.Storage.prototype, 'setItem')
   await ui.settings()
   const field = ui.doc.querySelector('[data-t3mp-ttl]')
@@ -1535,34 +1590,34 @@ test('large preference lists stay bounded and can find saved models across the w
   assert.deepEqual(h.calls, [])
 })
 
-test('a full legacy catalog obeys the chosen TTL and refreshes once across settings and two seats', async t => {
+test('the shared catalog obeys the chosen TTL and refreshes once across settings and two seats', async t => {
   const tick = wakeClock(t)
   const h = host(A)
-  let reads = 0, loads = 0
+  let reads = 0, refreshes = 0
   const pending = Promise.withResolvers()
-  h.directory.load = async () => { loads++ }
-  const catalog = async () => {
-    if (++reads === 2) await pending.promise
-    return { ok: true, value: { groups, routableProviders: [A.provider], failures: [] } }
+  const resolver = {
+    async readCatalog() { reads++; return readyCatalog([A.provider]) },
+    async refreshCatalog() { refreshes++; await pending.promise },
   }
-  const ui = await mount(t, sessions(h, h), [], undefined, catalog)
+  const ui = await mount(t, sessions(h, h), [], undefined, { resolver })
   await ui.settings()
   await chooseTTL(ui, ui.doc.querySelector('[data-t3mp-ttl]'), '1')
   await ui.open()
   await advance(tick, ui, 59000)
   await ui.click(ui.triggers()[0])
   await ui.open(1)
-  assert.deepEqual([reads, loads], [1, 1])
+  assert.deepEqual([reads, refreshes], [1, 0])
   await tick(ui, 1000)
-  assert.deepEqual([reads, loads], [2, 2])
+  assert.deepEqual([reads, refreshes], [1, 1])
   await ui.click(ui.doc.querySelector('[data-t3mp-refresh]'))
   await ui.click(ui.triggers()[1])
   await ui.open()
-  assert.deepEqual([reads, loads], [2, 2])
+  assert.deepEqual([reads, refreshes], [1, 1])
   await ui.act(async () => pending.resolve())
+  assert.deepEqual([reads, refreshes], [2, 1])
   await ui.click(ui.triggers()[0])
   await advance(tick, ui, 120000)
-  assert.deepEqual([reads, loads], [2, 2], 'open settings alone never polls')
+  assert.deepEqual([reads, refreshes], [2, 1], 'open settings alone never polls')
 })
 
 test('TTL joins a pending wake instead of forcing a competing refresh at reopen', async t => {
@@ -1573,7 +1628,7 @@ test('TTL joins a pending wake instead of forcing a competing refresh at reopen'
     async readCatalog() { return { status: 'ready', value: { groups, routableProviders: [A.provider] } } },
     async refreshCatalog() { refreshes++ },
   }
-  const ui = await mount(t, sessions(h), [], undefined, undefined, undefined, { resolver })
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   await ui.open()
   await ui.click(ui.triggers()[0])
   await advance(tick, ui, 300000)
@@ -1596,7 +1651,7 @@ test('an initial 0.4 discovery error is retried with a forced refresh after a co
     },
     async refreshCatalog() { refreshes++ },
   }
-  const ui = await mount(t, sessions(h), [], undefined, undefined, undefined, { resolver })
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   await ui.open()
   await advance(tick, ui, 29999)
   assert.deepEqual([reads, refreshes], [1, 0])
@@ -1613,7 +1668,7 @@ test('an outstanding selection stays locked even when the host refresh changes s
     async readCatalog() { return { status: 'ready', value: { groups, routableProviders: [A.provider, B.provider] } } },
     async refreshCatalog() { refreshes++ },
   }
-  const ui = await mount(t, sessions(h), [], undefined, undefined, undefined, { resolver })
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   await ui.open()
   await ui.act(async () => h.directory.publish({ status: 'ready', pending: B }))
   await advance(tick, ui, 300000)
@@ -1637,7 +1692,7 @@ test('closing the last settings view invalidates pending writes and does not lea
     },
     async refreshCatalog() {},
   }
-  const ui = await mount(t, sessions(host()), [], undefined, undefined, undefined, { resolver })
+  const ui = await mount(t, sessions(host()), [], undefined, { resolver })
   await ui.render(0)
   await ui.settings()
   const refresh = () => ui.doc.querySelector('[data-t3mp-refresh]')
@@ -1674,18 +1729,48 @@ test('manual refresh confirms inside the same button and restarts the feedback t
   assert.equal(cache.childElementCount, 1)
 })
 
+test('an external catalog recovery does not confirm a failed manual refresh', async t => {
+  const tick = wakeClock(t)
+  captureWarnings(t)
+  let state = readyCatalog([A.provider], groups)
+  const resolver = {
+    catalogState: {
+      getSnapshot: () => state,
+      subscribe(fn) { this.notify = fn; return () => { delete this.notify } },
+    },
+    async readCatalog() { return state },
+    async refreshCatalog() { state = { status: 'error', value: null } },
+  }
+  const ui = await mount(t, sessions(host()), [], undefined, { resolver })
+  await ui.settings()
+  const button = ui.doc.querySelector('[data-t3mp-refresh]')
+  await ui.click(button)
+  await tick(ui, 3000)
+  assert.match(ui.doc.querySelector('[role=alert]').textContent, /Refresh failed/)
+  await ui.act(async () => {
+    state = readyCatalog([A.provider], groups)
+    resolver.catalogState.notify()
+  })
+  assert.ok(!ui.doc.querySelector('[role=alert]'))
+  assert.equal(button.textContent, 'Refresh now')
+})
+
 test('a background recovery cannot confirm a failed or superseded manual refresh', async t => {
   const tick = wakeClock(t)
   const warnings = captureWarnings(t)
   const delayed = Promise.withResolvers()
   const value = { groups, routableProviders: [A.provider], failures: [] }
   let reads = 0
-  const ui = await mount(t, sessions(host()), [], undefined, async () => {
-    reads++
-    if (reads === 2) return { ok: false }
-    if (reads === 4) return delayed.promise
-    return { ok: true, value }
-  })
+  const resolver = {
+    async readCatalog() {
+      reads++
+      if (reads === 2) return { status: 'error', value: null, error: 'private' }
+      if (reads === 4) return delayed.promise
+      return { status: 'ready', value, error: null }
+    },
+    async refreshCatalog() {},
+  }
+  const ui = await mount(t, sessions(host()), [], undefined, { resolver })
   await ui.settings()
   const button = ui.doc.querySelector('[data-t3mp-refresh]')
   await ui.click(button)
@@ -1704,7 +1789,7 @@ test('a background recovery cannot confirm a failed or superseded manual refresh
   await tick(ui, 500)
   assert.equal(reads, 5)
   assert.equal(button.textContent, 'Refresh now')
-  await ui.act(async () => delayed.resolve({ ok: true, value }))
+  await ui.act(async () => delayed.resolve({ status: 'ready', value, error: null }))
   assert.equal(button.textContent, 'Refresh now')
 })
 
@@ -1721,7 +1806,7 @@ test('manual refresh distinguishes an incomplete shared reply from a successful 
     async readCatalog() { return { status: 'ready', value: replies[i] } },
     async refreshCatalog() { i++ },
   }
-  const ui = await mount(t, sessions(h), [], undefined, undefined, undefined, { resolver })
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   await ui.settings()
   await ui.click(providerToggle(ui, A.provider))
   const refresh = ui.doc.querySelector('[data-t3mp-refresh]')
@@ -1771,19 +1856,27 @@ test('bundle controls localize icon validation and storage errors, keeping the p
 test('foreground sleep wakes closed seats, refreshing both routes and the directory without a click', async t => {
   const tick = wakeClock(t)
   const h = host(A)
-  let reads = 0, loads = 0
-  h.directory.load = async () => {
-    if (++loads > 1) h.directory.publish({ groups: [{ ...groups[0], models: [{ id: A.model, name: 'Fresh' }] }] })
+  let reads = 0, refreshes = 0
+  const freshGroups = [{ ...groups[0], models: [{ id: A.model, name: 'Fresh' }] }]
+  const resolver = {
+    async readCatalog() {
+      reads++
+      return refreshes ? readyCatalog([A.provider], freshGroups) : readyCatalog([])
+    },
+    async refreshCatalog() {
+      refreshes++
+      h.directory.publish({ groups: freshGroups })
+    },
   }
-  const ui = await mount(t, sessions(h, h), [], undefined, async () => routes(++reads === 1 ? [] : [A.provider]))
+  const ui = await mount(t, sessions(h, h), [], undefined, { resolver })
   await ui.open()
   await ui.click(ui.triggers()[0])
   assert.match(ui.triggers()[0].textContent, /Unavailable/)
   for (let i = 0; i < 6; i++) await tick(ui, 10000)
-  assert.deepEqual([reads, loads], [1, 1], 'no network polling')
+  assert.deepEqual([reads, refreshes], [1, 0], 'no network polling')
   await tick(ui, 90000, true)
   await tick(ui, 1000)
-  assert.deepEqual([reads, loads], [2, 2], 'one read per shared catalog and directory')
+  assert.deepEqual([reads, refreshes], [2, 1], 'one refresh per shared catalog')
   for (const button of ui.triggers()) {
     assert.equal(button.querySelector('.t3mp-trigger-label').textContent, 'Fresh')
     assert.ok(!button.querySelector('.t3mp-badge'))
@@ -1801,46 +1894,34 @@ async function signal(ui, ...names) {
   })
 }
 
-test('wake refreshes a cached DSH 0.3 catalog once; retry also invalidates the shared ready value', async t => {
+test('wake refreshes a cached 0.4 catalog once; retry also invalidates the shared ready value', async t => {
   const tick = wakeClock(t)
   const first = host(A), second = host(B)
-  let reads = 0
+  let refreshes = 0
   let cached = { routableProviders: [], groups: [], failures: [optionalFailure] }
-  const models = { catalog: async () => {
-    reads++
-    return { ok: true, value: { routableProviders: [A.provider, B.provider], groups, failures: [] } }
-  } }
-  let inflight
-  const shared = {
-    refresh() {
-      inflight = models.catalog().then(({ value }) => {
-        cached = value
-        for (const h of [first, second]) h.directory.publish(cached)
-        inflight = undefined
-        return cached
-      })
+  for (const h of [first, second]) h.directory.publish(cached)
+  const resolver = {
+    async readCatalog() { return { status: 'ready', value: cached, error: null } },
+    async refreshCatalog() {
+      refreshes++
+      cached = { routableProviders: [A.provider, B.provider], groups, failures: [] }
+      for (const h of [first, second]) h.directory.publish(cached)
     },
-    load: () => inflight ?? Promise.resolve(cached),
   }
-  for (const h of [first, second]) {
-    h.directory.publish(cached)
-    h.directory.catalog = shared
-    h.directory.load = async () => { await shared.load(); return h.directory.store.getSnapshot() }
-  }
-  const ui = await mount(t, sessions(first, second), [], undefined, undefined, models)
+  const ui = await mount(t, sessions(first, second), [], undefined, { resolver })
   assert.equal(ui.triggers()[0].textContent, 'Set up models')
   await signal(ui, 'focus', 'pageshow', 'visibilitychange', 'resume')
   await tick(ui, 500)
   assert.match(ui.triggers()[0].title, /Twin model/)
   assert.match(ui.triggers()[1].title, /Twin model/)
-  assert.equal(reads, 1)
+  assert.equal(refreshes, 1)
   await ui.open()
   assert.ok(ui.doc.querySelector('[data-t3mp-row]'))
   await ui.act(async () => first.directory.publish({ groups: [], failures: [optionalFailure] }))
-  const before = reads
+  const before = refreshes
   assert.ok(!ui.doc.querySelector('.t3mp-panel details'))
   await ui.click(ui.doc.querySelector('.t3mp-setup .t3mp-retry'))
-  assert.equal(reads, before + 1)
+  assert.equal(refreshes, before + 1)
   assert.ok(ui.doc.querySelector('[data-t3mp-row]'))
   assert.deepEqual(first.calls, [])
 })
@@ -1849,24 +1930,29 @@ test('early wake before network retries failed reads and stale empty successes, 
   const tick = wakeClock(t)
   const lines = captureWarnings(t)
   const h = host(A)
-  let reads = 0, loads = 0
-  h.directory.load = async () => {
-    loads++
-    if (loads === 1) throw new Error('transport')
-    h.directory.publish({ groups: loads < 3 ? [] : groups })
+  let refreshes = 0, state = { status: 'error', value: null, error: 'transport' }
+  const resolver = {
+    async readCatalog() { return state },
+    async refreshCatalog() {
+      refreshes++
+      if (refreshes === 1) {
+        state = { status: 'error', value: null, error: 'transport' }
+        return
+      }
+      const nextGroups = refreshes < 3 ? [] : groups
+      const nextRoutes = refreshes < 3 ? [] : [A.provider]
+      h.directory.publish({ groups: nextGroups })
+      state = readyCatalog(nextRoutes, nextGroups)
+    },
   }
-  const ui = await mount(t, sessions(h), [], undefined, async () => {
-    reads++
-    if (reads === 1) return refused()
-    return routes(reads < 3 ? [] : [A.provider])
-  })
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   await signal(ui, 'online', 'focus', 'pageshow')
   await tick(ui, 500)
-  assert.deepEqual([reads, loads], [1, 1])
+  assert.equal(refreshes, 1)
   for (let i = 0; i < 50; i++) await tick(ui, 1000)
-  assert.deepEqual([reads, loads], [3, 3])
+  assert.equal(refreshes, 3)
   assert.match(ui.triggers()[0].title, /Twin model/)
-  assert.equal(lines.length, 2)
+  assert.equal(lines.length, 1)
 })
 
 test('wake attempts are bounded for signed-out users and stop on last seat unmount', async t => {
@@ -1874,7 +1960,11 @@ test('wake attempts are bounded for signed-out users and stop on last seat unmou
   const h = host(A)
   h.directory.publish({ groups: [] })
   let reads = 0
-  const ui = await mount(t, sessions(h), [], undefined, async () => { reads++; return routes([]) })
+  const resolver = {
+    async readCatalog() { reads++; return readyCatalog([], []) },
+    async refreshCatalog() {},
+  }
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   await signal(ui, 'resume')
   for (let i = 0; i < 90; i++) await tick(ui, 1000)
   assert.ok(reads >= 2 && reads <= 4, `bounded retries: ${reads}`)
@@ -1892,14 +1982,19 @@ test('reset supersedes a stuck pre-sleep read and stale results cannot disable r
   const h = host(A)
   const old = Promise.withResolvers()
   let reads = 0
-  const ui = await mount(t, sessions(h), [], undefined, async () => {
-    reads++
-    if (reads === 1) return routes([A.provider])
-    if (reads === 2) return old.promise
-    return routes([A.provider, B.provider])
-  })
+  const resolver = {
+    async readCatalog() {
+      reads++
+      if (reads === 1) return readyCatalog([A.provider])
+      if (reads === 2) return old.promise
+      return readyCatalog([A.provider, B.provider])
+    },
+    async refreshCatalog() {},
+  }
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   await ui.open()
   await ui.click(ui.triggers()[0])
+  await advance(tick, ui, 300000)
   await ui.open()
   await ui.click(ui.rail(B.provider))
   const disabled = () => ui.doc.querySelector('[data-t3mp-row]').disabled
@@ -1909,7 +2004,7 @@ test('reset supersedes a stuck pre-sleep read and stale results cannot disable r
   await tick(ui, 500)
   assert.equal(reads, 3)
   assert.ok(!disabled())
-  await ui.act(async () => { old.resolve(routes([])); await old.promise })
+  await ui.act(async () => { old.resolve(readyCatalog([])); await old.promise })
   assert.ok(!disabled())
   await ui.click(ui.doc.querySelector('[data-t3mp-row]'))
   assert.deepEqual(h.calls, [B])
@@ -1918,20 +2013,22 @@ test('reset supersedes a stuck pre-sleep read and stale results cannot disable r
 test('no unbounded requests on repeated wake while transport is wedged', async t => {
   const tick = wakeClock(t)
   const h = host(A)
-  let reads = 0, loads = 0
+  let reads = 0
   const stuck = Promise.withResolvers()
-  h.directory.load = async () => { loads++; await stuck.promise }
-  const ui = await mount(t, sessions(h), [], undefined, async () => { reads++; return stuck.promise })
+  const resolver = {
+    async readCatalog() { reads++; return stuck.promise },
+    async refreshCatalog() {},
+  }
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   for (let i = 0; i < 20; i++) {
     await signal(ui, 'online', 'focus')
     await tick(ui, 2000)
   }
   assert.equal(reads, 2, 'allow one replacement for a pre-wake read')
-  assert.equal(loads, 1, 'legacy directories cannot discard overlapping writes')
   await ui.render(0)
-  await ui.act(async () => { stuck.resolve(routes([])); await stuck.promise })
+  await ui.act(async () => { stuck.resolve(readyCatalog([])); await stuck.promise })
   await tick(ui, 5000)
-  assert.deepEqual([reads, loads], [2, 1])
+  assert.equal(reads, 2)
 })
 
 test('a wake does not disturb an in-flight selection; recovery resumes after it', async t => {
@@ -1939,17 +2036,20 @@ test('a wake does not disturb an in-flight selection; recovery resumes after it'
   const h = host(A)
   const request = Promise.withResolvers()
   h.next(() => request.promise)
-  let loads = 0
-  h.directory.load = async () => { loads++ }
-  const ui = await mount(t, sessions(h))
+  let refreshes = 0
+  const resolver = {
+    async readCatalog() { return readyCatalog([A.provider, B.provider]) },
+    async refreshCatalog() { refreshes++ },
+  }
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   await ui.model(B)
   assert.equal(h.directory.store.getSnapshot().status, 'selecting')
   await signal(ui, 'focus')
   await tick(ui, 500)
-  assert.equal(loads, 1)
+  assert.equal(refreshes, 0)
   await ui.act(async () => { request.resolve({ ok: true }); await request.promise })
   await tick(ui, 3000)
-  assert.equal(loads, 2)
+  assert.equal(refreshes, 1)
   assert.deepEqual(h.calls, [B])
   assert.deepEqual(h.directory.store.getSnapshot().current, B)
 })
@@ -1959,27 +2059,35 @@ test('a stalled first wake read gets a bounded replacement even without another 
   const stuck = Promise.withResolvers()
   const h = host(A)
   let reads = 0
-  const ui = await mount(t, sessions(h), [], undefined, async () => {
-    reads++
-    if (reads === 1) return routes([])
-    if (reads === 2) return stuck.promise
-    return routes([A.provider])
-  })
+  const resolver = {
+    async readCatalog() {
+      reads++
+      if (reads === 1) return readyCatalog([])
+      if (reads === 2) return stuck.promise
+      return readyCatalog([A.provider])
+    },
+    async refreshCatalog() {},
+  }
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   await ui.open()
   await ui.click(ui.triggers()[0])
   await signal(ui, 'focus')
   for (let i = 0; i < 35; i++) await tick(ui, 1000)
   assert.equal(reads, 3)
   assert.ok(!ui.triggers()[0].querySelector('.t3mp-badge'))
-  await ui.act(async () => { stuck.resolve(routes([])); await stuck.promise })
+  await ui.act(async () => { stuck.resolve(readyCatalog([])); await stuck.promise })
   assert.ok(!ui.triggers()[0].querySelector('.t3mp-badge'))
 })
 
 test('provider and credential events refresh closed seats once, including when focus stays put', async t => {
   const tick = wakeClock(t)
   const h = host(A)
-  let reads = 0
-  const ui = await mount(t, sessions(h), [], undefined, async () => routes(++reads === 1 ? [] : [A.provider]))
+  let reads = 0, refreshes = 0
+  const resolver = {
+    async readCatalog() { return readyCatalog(++reads === 1 ? [] : [A.provider]) },
+    async refreshCatalog() { refreshes++ },
+  }
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   await ui.open()
   await ui.click(ui.triggers()[0])
   assert.ok(ui.triggers()[0].querySelector('.t3mp-badge'))
@@ -1987,18 +2095,21 @@ test('provider and credential events refresh closed seats once, including when f
     await ui.emit(type)
   }
   await tick(ui, 500)
-  assert.equal(reads, 2)
+  assert.deepEqual([reads, refreshes], [2, 0])
   assert.ok(!ui.triggers()[0].querySelector('.t3mp-badge'))
 })
 
 test('a genuinely empty catalog without diagnostics still offers one retry', async t => {
   const h = host(A)
   h.directory.publish({ groups: [] })
-  let loads = 0
-  h.directory.load = async () => {
-    if (++loads === 2) h.directory.publish({ groups })
+  let refreshes = 0
+  const resolver = {
+    async readCatalog() { return readyCatalog(refreshes ? [A.provider] : [], refreshes ? groups : []) },
+    async refreshCatalog() {
+      if (++refreshes === 1) h.directory.publish({ groups })
+    },
   }
-  const ui = await mount(t, sessions(h), [], undefined, async () => routes([A.provider]))
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   await ui.open()
   const retry = ui.doc.querySelectorAll('.t3mp-retry')
   assert.equal(retry.length, 1)
@@ -2011,12 +2122,16 @@ test('reopening while a read is pending shares the catalog RPC', async t => {
   const h = host(A)
   let reads = 0
   const pending = Promise.withResolvers()
-  const ui = await mount(t, sessions(h), [], undefined, async () => { reads++; return pending.promise })
+  const resolver = {
+    async readCatalog() { reads++; return pending.promise },
+    async refreshCatalog() {},
+  }
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   await ui.open()
   await ui.click(ui.triggers()[0])
   await ui.open()
   assert.equal(reads, 1)
-  await ui.act(async () => { pending.resolve(routes([A.provider])); await pending.promise })
+  await ui.act(async () => { pending.resolve(readyCatalog([A.provider])); await pending.promise })
   assert.match(ui.rail(B.provider).title, /Unavailable/)
 })
 
@@ -2088,37 +2203,55 @@ test('first-load UI appears only after the delay and only inside an empty list',
   assert.equal(ui.doc.querySelector('.t3mp-status'), null)
 })
 
-test('DSH 0.3 availability comes from models.catalog rather than the legacy session', async t => {
-  const models = { catalog: async () => ({ ok: true, value: { routableProviders: [A.provider] } }) }
-  const ui = await mount(t, sessions(host(A)), [], undefined, undefined, models)
+test('DSH 0.4 availability reads only public readCatalog/refreshCatalog without calling directory.load', async t => {
+  const h = host(A)
+  let legacyLoads = 0
+  h.directory.load = async () => { legacyLoads++ }
+  const resolver = {
+    async readCatalog() { return readyCatalog([A.provider]) },
+    async refreshCatalog() {},
+  }
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   await ui.open()
   assert.doesNotMatch(ui.rail(A.provider).title, /Unavailable/)
   assert.match(ui.rail(B.provider).title, /Unavailable/)
+  assert.equal(legacyLoads, 0)
 })
 
 test('availability warnings never echo remote codes or messages and keep the last catalog', async t => {
+  const tick = wakeClock(t)
   const lines = captureWarnings(t)
   const replies = [
-    () => ({ ok: true, value: { routableProviders: [A.provider] } }),
-    () => ({ ok: false, error: { code: 'private/code', message: 'private\nBearer secret' } }),
+    () => readyCatalog([A.provider]),
+    () => ({ status: 'error', value: null, error: 'private/code: private\nBearer secret' }),
     () => { throw new DOMException('cancelled', 'AbortError') },
     () => { throw new Error('private transport') },
   ]
   let index = 0
-  const ui = await mount(t, sessions(host(A)), [], undefined, async () => replies[index++]())
-  for (let i = 0; i < replies.length; i++) {
+  const resolver = {
+    async readCatalog() { return replies[index++]() },
+    async refreshCatalog() {},
+  }
+  const ui = await mount(t, sessions(host(A)), [], undefined, { resolver })
+  await ui.open()
+  assert.match(ui.rail(B.provider).title, /Unavailable/)
+  await ui.click(ui.triggers()[0])
+  await advance(tick, ui, 300000)
+  for (let i = 1; i < replies.length; i++) {
     await ui.open()
     assert.match(ui.rail(B.provider).title, /Unavailable/)
     await ui.click(ui.triggers()[0])
+    await advance(tick, ui, 30000)
   }
   assert.deepEqual(lines, [
-    ['[t3-model-picker] purpose=availability stage=catalog code=refused'],
+    ['[t3-model-picker] purpose=availability stage=catalog code=failed'],
     ['[t3-model-picker] purpose=availability stage=catalog code=failed'],
   ])
 })
 
 test('unavailable models retain their name and status when the badge collapses to an icon', async t => {
-  const ui = await mount(t, sessions(host(A)), [], undefined, async () => routes([]))
+  const resolver = { async readCatalog() { return readyCatalog([]) }, async refreshCatalog() {} }
+  const ui = await mount(t, sessions(host(A)), [], undefined, { resolver })
   await ui.open()
   await ui.click(ui.rail(A.provider))
   const row = ui.doc.querySelector('[data-t3mp-row][aria-checked=true]')
@@ -2132,19 +2265,23 @@ test('unavailable models retain their name and status when the badge collapses t
 })
 
 test('availability badges keep the last answer until a new one arrives', async t => {
+  const tick = wakeClock(t)
   const h = host(A)
   const { promise, resolve } = Promise.withResolvers()
-  const catalog = providers => ({ ok: true, value: { routableProviders: providers } })
   let reads = 0
-  const ui = await mount(t, sessions(h), [], undefined,
-    async () => ++reads === 1 ? catalog([A.provider]) : promise)
+  const resolver = {
+    async readCatalog() { return ++reads === 1 ? readyCatalog([A.provider]) : promise },
+    async refreshCatalog() {},
+  }
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   await ui.open()
   assert.match(ui.rail(B.provider).title, /Unavailable/)
   await ui.click(ui.triggers()[0])
+  await advance(tick, ui, 300000)
   await ui.open()
   assert.equal(reads, 2)
   assert.match(ui.rail(B.provider).title, /Unavailable/, 'refresh does not remove the badge temporarily')
-  await ui.act(async () => { resolve(catalog([A.provider, B.provider])); await promise })
+  await ui.act(async () => { resolve(readyCatalog([A.provider, B.provider])); await promise })
   assert.doesNotMatch(ui.rail(B.provider).title, /Unavailable/)
 })
 
@@ -2649,12 +2786,15 @@ test('picker exposes a sibling favorite, keeps delegated hover and roves the foc
 
 test('mixed search skips disabled providers without switching the focused action', async t => {
   const h = host({ provider: 'A', model: 'match' })
-  h.directory.publish({ groups: ['A', 'B', 'C'].map(id => ({
+  const customGroups = ['A', 'B', 'C'].map(id => ({
     id, name: id, models: [{ id: 'match', name: `Match ${id}` }],
-  })) })
-  const ui = await mount(t, sessions(h), [], undefined, async () => ({
-    ok: true, value: { routableProviders: ['A', 'C'] },
   }))
+  h.directory.publish({ groups: customGroups })
+  const resolver = {
+    async readCatalog() { return readyCatalog(['A', 'C'], customGroups) },
+    async refreshCatalog() {},
+  }
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   await ui.open()
   await searchFor(ui, 'match')
   const [a, b, c] = ui.doc.querySelectorAll('button[data-t3mp-row]')
@@ -2677,9 +2817,11 @@ test('mixed search skips disabled providers without switching the focused action
 
 test('an unavailable search has no keyboard activation or roving stop', async t => {
   const h = host(A)
-  const ui = await mount(t, sessions(h), [], undefined, async () => ({
-    ok: true, value: { routableProviders: [A.provider] },
-  }))
+  const resolver = {
+    async readCatalog() { return readyCatalog([A.provider], [groups[1]]) },
+    async refreshCatalog() {},
+  }
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   await ui.act(async () => h.directory.publish({ groups: [groups[1]] }))
   await ui.open()
   await searchFor(ui, 'twin')
@@ -2758,7 +2900,8 @@ test('composition does not consume picker navigation, selection or chords', asyn
 test('highlight survives availability transitions and clears on active rail re-click', async t => {
   const { promise, resolve } = Promise.withResolvers()
   const h = host(A)
-  const ui = await mount(t, sessions(h), [], undefined, () => promise)
+  const resolver = { async readCatalog() { return promise }, async refreshCatalog() {} }
+  const ui = await mount(t, sessions(h), [], undefined, { resolver })
   await ui.open()
   await ui.click(ui.rail(B.provider))
   const row = ui.doc.querySelector('button[data-t3mp-row]')
@@ -2767,7 +2910,7 @@ test('highlight survives availability transitions and clears on active rail re-c
   })
   assert.ok(row.classList.contains('t3mp-row-active'))
   await ui.act(async () => {
-    resolve({ ok: true, value: { routableProviders: [A.provider] } })
+    resolve(readyCatalog([A.provider]))
     await promise
   })
   assert.ok(row.disabled, 'row became unavailable')
@@ -2928,4 +3071,101 @@ test('this-bound host directory stores work without throwing', async t => {
   const ui = await mount(t, new Map([['session-1', { directory, calls: [] }]]))
   await ui.open()
   assert.ok(ui.doc.querySelectorAll('button[data-t3mp-row]').length > 0)
+})
+
+test('opening Favorites leaves unfavorited providers untouched and virtualized providers skip off-screen ids', async t => {
+  const largeModels = Array.from({ length: 200 }, (_, i) => ({ id: `or-${i}`, name: `OR #${i}` }))
+  let untouchedReads = 0
+  let tailIdReads = 0
+  for (let i = 0; i < largeModels.length; i += 1) {
+    const idVal = largeModels[i].id
+    const isTail = i === largeModels.length - 1
+    Object.defineProperty(largeModels[i], 'id', {
+      configurable: true, enumerable: true,
+      get() {
+        untouchedReads += 1
+        if (isTail) tailIdReads += 1
+        return idVal
+      },
+    })
+  }
+  const h = host({ provider: 'deepseek', model: 'ds-0' })
+  h.directory.publish({
+    groups: [
+      { id: 'deepseek', name: 'DeepSeek', models: [{ id: 'ds-0', name: 'DS #0' }, { id: 'ds-1', name: 'DS #1' }] },
+      { id: 'openrouter', name: 'OpenRouter', models: largeModels },
+    ],
+  })
+  const ui = await mount(t, sessions(h), [
+    ['dsh.t3-model-picker.favorites.v1', JSON.stringify([{ provider: 'deepseek', model: 'ds-0' }])],
+  ])
+  Object.defineProperty(ui.window.HTMLElement.prototype, 'offsetHeight', {
+    configurable: true,
+    get() {
+      if (this.classList?.contains('t3mp-trigger')) return 28
+      if (this.classList?.contains('t3mp-panel')) return 346
+      if (this.classList?.contains('t3mp-row')) return 38
+      if (this.classList?.contains('t3mp-section-head')) return 23
+      return 0
+    },
+  })
+  Object.defineProperty(ui.window.HTMLElement.prototype, 'clientHeight', {
+    configurable: true,
+    get() { return this.classList?.contains('t3mp-list') ? 240 : 0 },
+  })
+  await ui.open()
+  assert.equal(ui.doc.querySelectorAll('button[data-t3mp-row]').length, 1)
+  assert.equal(untouchedReads, 0, 'opening Favorites must not read models in unfavorited providers')
+  await ui.click(ui.rail('openrouter'))
+  assert.ok(ui.doc.querySelectorAll('button[data-t3mp-row]').length > 0)
+  assert.equal(tailIdReads, 0, 'opening a virtualized provider must not read off-screen model ids')
+})
+
+test('settings star toggles and filters avoid rereading unchanged source models', async t => {
+  const largeModels = Array.from({ length: 120 }, (_, i) => ({ id: `or-${i}`, name: `OR #${i}` }))
+  let nameReads = 0
+  let idReads = 0
+  for (const model of largeModels) {
+    const idVal = model.id
+    const nameVal = model.name
+    Object.defineProperty(model, 'id', { configurable: true, enumerable: true, get() { idReads += 1; return idVal } })
+    Object.defineProperty(model, 'name', { configurable: true, enumerable: true, get() { nameReads += 1; return nameVal } })
+  }
+  const h = host({ provider: 'deepseek', model: 'ds-0' })
+  h.directory.publish({
+    groups: [
+      { id: 'deepseek', name: 'DeepSeek', models: [{ id: 'ds-0', name: 'DS #0' }, { id: 'ds-1', name: 'DS #1' }] },
+      { id: 'openrouter', name: 'OpenRouter', models: largeModels },
+    ],
+  })
+  const ui = await mount(t, sessions(h))
+  await ui.settings()
+  await ui.click(providerToggle(ui, 'deepseek'))
+  idReads = 0
+  nameReads = 0
+  await ui.click(ui.doc.querySelector('[data-t3mp-preference] [data-t3mp-favorite]'))
+  assert.equal(idReads, 0, 'toggling an online favorite must not re-scan other providers')
+  assert.equal(nameReads, 0, 'toggling an online favorite must not re-read other model names')
+  await ui.click(ui.doc.querySelector('[data-t3mp-saved-only] input[type=checkbox]'))
+  assert.equal(idReads, 0, 'saved-only skips providers without saved preferences')
+  assert.equal(nameReads, 0, 'saved-only skips model name reads for providers without saved preferences')
+  await ui.click(ui.doc.querySelector('[data-t3mp-saved-only] input[type=checkbox]'))
+  const search = ui.doc.querySelector('.t3mp-settings input[type=search]')
+  for (const q of ['o', 'or', 'or-99']) await searchFor(ui, q, search)
+  assert.ok(nameReads <= largeModels.length, `search should normalize each model name at most once across keystrokes (got ${nameReads})`)
+  assert.ok(idReads <= largeModels.length, `search should normalize each model id at most once across keystrokes (got ${idReads})`)
+})
+
+test('DSH 0.4 client injects only current services without legacy remote.session dependency', () => {
+  const loaded = []
+  const savedLoader = globalThis.window
+  globalThis.window = { __ModuleLoader__: { load(def) { loaded.push(def) } } }
+  try {
+    new Function(readFileSync(new URL('../client.js', import.meta.url), 'utf8'))()
+  } finally {
+    globalThis.window = savedLoader
+  }
+  const def = loaded.find(entry => entry.id === '@wuzicangjie/dsh-t3-model-picker')
+  const plugin = def.factory(name => name === '@deepseek-ai/dsh-client-ui-primitives' ? {} : createRequire(import.meta.url)(name))
+  assert.deepEqual(plugin.inject, ['slots', 'locale', 'sessions', 'modelDirectories', 'remote'])
 })

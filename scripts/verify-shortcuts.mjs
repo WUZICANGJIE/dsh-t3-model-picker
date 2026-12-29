@@ -100,7 +100,7 @@ const GROUPS = [
 const CURRENT = { provider: 'deepseek', model: 'deepseek-reasoner', reasoningEffort: 'medium' }
 
 /** Boot a page, load the real client half, and hand back what a check needs. */
-export async function boot({ platform = 'Linux', locale = 'en', directoryFor, storage = [], fetch, modelCatalog, models, resolver } = {}) {
+export async function boot({ platform = 'Linux', locale = 'en', directoryFor, storage = [], fetch, resolver } = {}) {
   const dom = new JSDOM('<!doctype html><html><body></body></html>', {
     url: 'http://localhost/',
     pretendToBeVisual: true,
@@ -137,8 +137,18 @@ export async function boot({ platform = 'Linux', locale = 'en', directoryFor, st
   const disposers = []
   const directory = createDirectory()
   const resolveDirectory = directoryFor ?? (() => directory)
-  const groups = resolveDirectory('session-1').store.getSnapshot().groups
-  const catalog = { ok: true, value: { groups, failures: [], routableProviders: groups.map(group => group.id) } }
+  const currentCatalog = () => {
+    const snap = resolveDirectory('session-1').store.getSnapshot()
+    return {
+      status: 'ready',
+      value: {
+        groups: snap.groups,
+        failures: snap.failures,
+        routableProviders: snap.groups.map(group => group.id),
+      },
+      error: null,
+    }
+  }
   let seat = null
   const handlers = new Map()
   const on = (type, fn) => {
@@ -149,8 +159,7 @@ export async function boot({ platform = 'Linux', locale = 'en', directoryFor, st
     effect(fn) { disposers.push(fn()) },
     on,
     locale: { register(_ns, dicts) { dictionaries = dicts } },
-    get(name) { return name === 'remote.models' ? models : undefined },
-    remote: { $on: on, session: { modelCatalog: modelCatalog ?? (() => Promise.resolve(catalog)) } },
+    remote: { $on: on },
     slots: {
       inject(_name, loadSeat) { return loadSeat() },
       register(options, component) {
@@ -159,7 +168,13 @@ export async function boot({ platform = 'Linux', locale = 'en', directoryFor, st
         return () => {}
       },
     },
-    modelDirectories: { directoryFor: resolveDirectory, ...resolver },
+    modelDirectories: {
+      directoryFor: resolveDirectory,
+      catalogState: { subscribe: () => () => {} },
+      readCatalog: async () => currentCatalog(),
+      refreshCatalog: async () => {},
+      ...resolver,
+    },
     sessions: { subagentAddress: () => undefined },
   }
 

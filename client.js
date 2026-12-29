@@ -577,7 +577,7 @@ window.__ModuleLoader__.load({
       for (let i = 0; i < list.length; i += 1) {
         keys.add(`${list[i].provider}\u0000${list[i].model}`)
       }
-      return { list, keys }
+      return { list, keys, providers: new Set(list.map(item => item.provider)) }
     }
 
     /** Favorites as one subscribable value, persisted to localStorage per toggle. */
@@ -823,8 +823,6 @@ window.__ModuleLoader__.load({
       let value = null
       const listeners = new Set()
       const mounted = new Map()
-      const loading = new WeakSet()
-      const directoryReads = new WeakMap()
       let latest
       let outstanding = 0
       let pending
@@ -853,7 +851,7 @@ window.__ModuleLoader__.load({
         window.clearTimeout(expiryTimer)
         if (!openCount || document.hidden || latest?.pending || pending !== undefined) return
         expiryTimer = window.setTimeout(() => {
-          if (!document.hidden && openCount) void load(undefined, true)
+          if (!document.hidden && openCount) void load(true)
         }, Math.max(0, deadline() - Date.now()))
       }
 
@@ -864,48 +862,31 @@ window.__ModuleLoader__.load({
         for (const listener of [...listeners]) listener()
       }
 
-      // Older directories own their own writes. Never overlap two loads on
-      // one directory, even when a newer catalog can already be requested.
-      const loadDirectory = async entry => {
-        if (latest && directoryReads.get(entry) === latest) return true
-        if (loading.has(entry)) return false
-        directoryReads.set(entry, latest)
-        loading.add(entry)
-        try {
-          await entry.load()
-          return true
-        } catch (error) {
-          directoryReads.delete(entry)
-          warnFailure('models', 'load', 'failed', error)
-          return false
-        } finally { loading.delete(entry) }
-      }
-
       const resolver = ctx.modelDirectories
-      const publicCatalog = typeof resolver.readCatalog === 'function' && typeof resolver.refreshCatalog === 'function'
-      const read = async (catalog, fresh) => {
-        if (publicCatalog) {
-          // 0.4 resolves refresh even on failure. An error can retain a stale value.
-          if (fresh) await resolver.refreshCatalog()
-          const state = await resolver.readCatalog()
-          if (state.status !== 'ready' || !state.value) return warnFailure('availability', 'catalog', 'failed')
-          return state.value
+      function acceptCatalog(result, requestId) {
+        const validGroups = Array.isArray(result.groups) && result.groups.every(group =>
+          typeof group?.id === 'string' && typeof group.name === 'string' && Array.isArray(group.models))
+        if (!Array.isArray(result.routableProviders) || !validGroups) {
+          warnFailure('availability', 'catalog', 'invalid')
+          return false
         }
-        // DSH 0.3's directory.load() returns a cached ready value. The shared
-        // controller is internal, so feature-detect it. Its refresh invalidates
-        // stale writes and updates all directory stores; load joins the same RPC.
-        if (catalog) {
-          if (fresh) catalog.refresh()
-          return catalog.load()
-        }
-        const models = ctx.get('remote.models')
-        const response = await (models ? models.catalog() : ctx.remote.session.modelCatalog())
-        if (!response.ok) return warnFailure('availability', 'catalog', 'refused', response.error)
-        return response.value
+        cached = true
+        expiresFrom = Date.now()
+        retryAt = 0
+        publish(result.routableProviders)
+        update({ phase: 'ready', requestId, groups: result.groups,
+          failures: Array.isArray(result.failures) ? result.failures : EMPTY_ARRAY })
+        return true
+      }
+      const read = async (fresh) => {
+        // 0.4 resolves refresh even on failure. An error can retain a stale value.
+        if (fresh) await resolver.refreshCatalog()
+        const state = await resolver.readCatalog()
+        if (state?.status !== 'ready' || !state.value) return warnFailure('availability', 'catalog', 'failed')
+        return state.value
       }
 
-      const load = async (directory, fresh = false, replace = false) => {
-        const directories = directory ? [directory] : [...mounted.keys()]
+      const load = async (fresh = false, replace = false) => {
         if (!active()) return false
         // A wake or host event already queued a read. A manual retry can
         // bring it forward; ordinary opens just wait for that generation.
@@ -913,32 +894,22 @@ window.__ModuleLoader__.load({
           if (!fresh || latest?.pending) return false
           cancel()
         }
-        for (const entry of mounted.keys()) {
-          const state = entry.store.getSnapshot()
-          if (selectionPending(state)) {
+        for (const store of mounted.keys()) {
+          if (selectionPending(store.getSnapshot())) {
             update({ phase: 'busy' })
             retryAt = Date.now() + 1500
             armExpiry()
             return false
           }
         }
-        const candidate = publicCatalog ? null : directories[0]?.catalog ?? resolver.catalog
-        const shared = typeof candidate?.refresh === 'function' && typeof candidate.load === 'function'
-          ? candidate : null
         if (!replace && !fresh) {
           if (Date.now() < retryAt) return false
           if (Date.now() >= deadline()) fresh = true
-          else if (cached) {
-            if (!publicCatalog && !shared && directory) return loadDirectory(directory)
-            return true
-          }
+          else if (cached) return true
         }
-        // Neither RPC accepts AbortSignal. Allow a replacement for a hung
+        // Catalog RPCs do not accept AbortSignal. Allow a replacement for a hung
         // pre-sleep operation, but never let a stream of signals pile up reads.
-        if (latest?.pending && !replace) {
-          if (!publicCatalog && !shared && directory) await loadDirectory(directory)
-          return false
-        }
+        if (latest?.pending && !replace) return false
         if (outstanding >= 2) {
           update({ phase: 'failed' })
           retryAt = Date.now() + 30000
@@ -949,43 +920,29 @@ window.__ModuleLoader__.load({
         latest = request
         outstanding++
         update({ phase: 'loading', requestId: Symbol() })
-        const routes = read(shared, fresh).then(result => {
-          if (!result || latest !== request) return false
-          // Only older availability RPCs may return routes without a catalog.
-          const routesOnly = !publicCatalog && !shared && result.groups === undefined
-          const validGroups = Array.isArray(result.groups) && result.groups.every(group =>
-            typeof group?.id === 'string' && typeof group.name === 'string' && Array.isArray(group.models))
-          if (!Array.isArray(result.routableProviders) || (!routesOnly && !validGroups)) {
-            warnFailure('availability', 'catalog', 'invalid')
-            return false
-          }
-          publish(result.routableProviders)
-          if (!routesOnly) update({
-            groups: result.groups,
-            failures: Array.isArray(result.failures) ? result.failures : EMPTY_ARRAY,
-          })
-          cached = !routesOnly
-          expiresFrom = Date.now()
-          retryAt = 0
-          return true
-        }).catch(error => {
+        let ok = false
+        try {
+          const result = await read(fresh)
+          if (result && latest === request) ok = acceptCatalog(result, settings.requestId)
+        } catch (error) {
           if (latest === request) warnFailure('availability', 'catalog', 'failed', error)
-          return false
-        }).finally(() => {
+        } finally {
           outstanding--
-        })
-        const loads = publicCatalog || (shared && (fresh || !directory)) ? [] : directories.map(loadDirectory)
-        const results = await Promise.all([routes, ...loads])
+        }
         request.pending = false
         if (latest !== request) return false
-        update({ phase: results[0] ? 'ready' : 'failed' })
-        if (!results[0] && (fresh || shared || publicCatalog)) retryAt = Date.now() + 30000
+        if (!ok) {
+          retryAt = Date.now() + 30000
+          update({ phase: 'failed' })
+        }
         armExpiry()
-        return results.every(Boolean) && value.size > 0 && directories.every(entry => {
-          const state = entry.store.getSnapshot()
-          return state.status === 'ready' && state.groups.length > 0
-            && (!state.current || value.has(state.current.provider))
-        })
+        if (!ok || value.size === 0) return false
+        for (const store of mounted.keys()) {
+          const state = store.getSnapshot()
+          if (state.status !== 'ready' || state.groups.length === 0
+            || (state.current && !value.has(state.current.provider))) return false
+        }
+        return true
       }
 
       const cancel = () => {
@@ -1014,7 +971,7 @@ window.__ModuleLoader__.load({
           const retry = attempt + 1 < delays.length
           // A transport restored before the network can hang rather than reject.
           if (retry) pending = window.setTimeout(() => schedule(attempt + 1), 8000)
-          const ready = await load(undefined, fresh, true)
+          const ready = await load(fresh, true)
           if (id !== cycle) return
           cancel()
           if (retry && !ready) schedule(attempt + 1)
@@ -1046,10 +1003,19 @@ window.__ModuleLoader__.load({
           if (now - last > 25000) wake()
           last = now
         }, 10000)
+        // Other DSH controls can refresh the shared catalog between our TTL checks.
+        // A pending read already joins the latest host generation.
+        const { catalogState } = resolver
+        const unsubscribe = catalogState.subscribe(() => {
+          if (latest?.pending) return
+          const state = catalogState.getSnapshot()
+          if (state.status === 'ready' && state.value && acceptCatalog(state.value)) armExpiry()
+        })
         const signals = [[window, 'focus'], [window, 'pageshow'], [window, 'online'],
           [document, 'visibilitychange'], [document, 'resume']]
         for (const [target, type] of signals) target.addEventListener(type, wake)
         return () => {
+          unsubscribe()
           window.clearInterval(timer)
           window.clearTimeout(expiryTimer)
           latest = undefined
@@ -1070,12 +1036,12 @@ window.__ModuleLoader__.load({
           refresh() {
             // load publishes the new request synchronously, before awaiting the catalog.
             const previous = settings.requestId
-            void load(undefined, true)
+            void load(true)
             return settings.requestId === previous ? null : settings.requestId
           },
           isCurrentProvider(id) {
-            for (const entry of mounted.keys()) {
-              if (entry.store.getSnapshot().current?.provider === id) return true
+            for (const store of mounted.keys()) {
+              if (store.getSnapshot().current?.provider === id) return true
             }
             return false
           },
@@ -1101,12 +1067,12 @@ window.__ModuleLoader__.load({
           armExpiry()
           return () => { openCount--; armExpiry() }
         },
-        mount(directory) {
-          mounted.set(directory, (mounted.get(directory) ?? 0) + 1)
+        mount(store) {
+          mounted.set(store, (mounted.get(store) ?? 0) + 1)
           return () => {
-            const count = mounted.get(directory) - 1
-            if (count) mounted.set(directory, count)
-            else mounted.delete(directory)
+            const count = mounted.get(store) - 1
+            if (count) mounted.set(store, count)
+            else mounted.delete(store)
             stopIfUnused()
           }
         },
@@ -1404,7 +1370,7 @@ window.__ModuleLoader__.load({
     const EFFORT_LABELS = new Set(['low', 'medium', 'high', 'minimal', 'xhigh', 'max', 'none', 'off'])
 
     // Fixed-height, single-line rows keep the scrollbar independent of which models have overrides.
-    function PreferenceList({ group, favorites, onEdit, t }) {
+    function PreferenceList({ group, favorites, saved, efforts, onEdit, t }) {
       const { rows, names } = group
       const count = rows.length
       const [first, setFirst] = useState(0)
@@ -1444,7 +1410,9 @@ window.__ModuleLoader__.load({
           setFirst(index)
         }
       }
-      const renderRow = ({ id, provider, model, name, favorite, level }, index) => {
+      const renderRow = ({ id, provider, model, name }, index) => {
+        const favorite = saved.keys.has(`${provider}\u0000${model}`)
+        const level = efforts?.get(id)?.level
         const route = `${provider} / ${model}`
         const action = t(favorite ? 'favorite.remove' : 'favorite.add')
         const label = EFFORT_LABELS.has(level) ? t(`settings.${level}`) : level
@@ -1495,20 +1463,20 @@ window.__ModuleLoader__.load({
         if (group.models.has(model)) return
         const provider = group.id
         const id = JSON.stringify([provider, model])
-        const favorite = saved.keys.has(`${provider}\u0000${model}`)
-        group.models.set(model, { id, provider, model, name, favorite, level: efforts?.get(id)?.level })
+        group.models.set(model, { id, provider, model, name })
         group.names.set(name, (group.names.get(name) ?? 0) + 1)
       }
       for (const group of groups) {
         const provider = ensure(group.id, group.name)
         for (const model of group.models) add(provider, model.id, model.name || model.id)
       }
-      for (const item of saved.list) add(ensure(item.provider), item.model)
+      if (saved) for (const item of saved.list) add(ensure(item.provider), item.model)
       if (efforts) for (const item of efforts.values()) add(ensure(item.provider), item.model)
-      for (const id of icons.keys()) ensure(id)
-      return [...providers.values()].map(({ name, models, ...provider }) => ({
+      if (icons) for (const id of icons.keys()) ensure(id)
+      const rows = [...providers.values()].map(({ name, models, ...provider }) => ({
         ...provider, name, duplicate: providerNames.get(name) > 1, rows: [...models.values()],
       }))
+      return { rows, providers }
     }
 
     function ModelPreferences({ t, groups, favorites, saved, loading, providerIcons, providerBrands }) {
@@ -1544,19 +1512,29 @@ window.__ModuleLoader__.load({
           : savedOnlyRef.current?.querySelector('input[type=checkbox]')
         target?.focus()
       }, [saved, efforts])
-      const providers = useMemo(() => preferenceGroups(groups, saved, efforts, icons), [groups, saved, efforts, icons])
+      // Favorite and effort changes normally affect only the visible rows. Rebuild the
+      // list only when an offline preference adds a model or provider to the catalog.
+      const catalog = useMemo(() => preferenceGroups(groups), [groups])
+      const providers = useMemo(() => {
+        const missing = item => !catalog.providers.get(item.provider)?.models.has(item.model)
+        if (saved.list.some(missing) || (efforts && [...efforts.values()].some(missing)) ||
+            [...icons.keys()].some(id => !catalog.providers.has(id))) {
+          return preferenceGroups(groups, saved, efforts, icons).rows
+        }
+        return catalog.rows
+      }, [catalog, groups, saved, efforts, icons])
       const needle = normalize(query)
       const filtering = Boolean(needle || savedOnly)
       const filtered = useMemo(() => {
         if (!filtering) return providers
         return providers.flatMap(provider => {
           const match = !needle || provider.terms.some(term => term.includes(needle))
-          const rows = provider.rows.filter(({ model, name, favorite, level }) =>
-            (!savedOnly || favorite || level) && (match || normalize(name).includes(needle) || normalize(model).includes(needle)))
+          const rows = provider.rows.filter(({ id, model, name }) =>
+            (!savedOnly || saved.keys.has(`${provider.id}\u0000${model}`) || efforts?.has(id)) && (match || normalize(name).includes(needle) || normalize(model).includes(needle)))
           if (!rows.length && (savedOnly || !match)) return []
           return [{ ...provider, rows }]
         })
-      }, [providers, filtering, savedOnly, needle])
+      }, [providers, filtering, savedOnly, needle, saved, efforts])
       function resetMatches() {
         setFoldedMatches(new Set())
         setMatchPage(0)
@@ -1615,7 +1593,7 @@ window.__ModuleLoader__.load({
             brand: brands.get(provider.id), t, expanded: open,
             onToggle: () => toggle(provider.id),
           }, open ? h(PreferenceList, {
-            key: `${savedOnly}:${needle}`, group: provider, favorites, onEdit, t,
+            key: `${savedOnly}:${needle}`, group: provider, favorites, saved, efforts, onEdit, t,
           }) : null)
         }) : h('p', null, t(emptyKey)),
       )
@@ -1769,14 +1747,16 @@ window.__ModuleLoader__.load({
         providerMetaById.set(group.id, meta)
         offset += group.models.length
       }
-      return { providers, providerMetaById, count: offset, allRows: null, rowByKey: null, searchReady: false }
+      return { providers, providerMetaById, count: offset, allRows: null, searchReady: false }
     }
+
+    const rowKey = row => row.key ??= `${row.provider}\u0000${row.model.id}`
 
     function ensureProviderRows(meta) {
       if (meta.rows !== null) return meta.rows
       const { id: provider, name: providerName, offset } = meta
       meta.rows = meta.models.map((model, i) => ({
-        key: `${provider}\u0000${model.id}`,
+        key: null,
         provider,
         providerName,
         model,
@@ -1804,15 +1784,7 @@ window.__ModuleLoader__.load({
       return index
     }
 
-    function ensureRowByKey(index) {
-      if (index.rowByKey !== null) return index.rowByKey
-      const map = new Map()
-      for (const provider of index.providers) {
-        for (const row of ensureProviderRows(provider)) map.set(row.key, row)
-      }
-      index.rowByKey = map
-      return map
-    }
+
 
     function ensureSearchIndex(index) {
       if (index.searchReady) return
@@ -2102,7 +2074,7 @@ window.__ModuleLoader__.load({
             const row = allRows[i]
             const score = scoreIndexedRow(row, tokens, qm0, qm1, qm2)
             if (score === null) continue
-            const isFav = favoriteKeys.size > 0 && favoriteKeys.has(row.key)
+            const isFav = favSnap.providers.has(row.provider) && favoriteKeys.has(rowKey(row))
             // Reuse the ranked entry in its section and in the virtual window.
             scored.push({ kind: 'row', row, score: isFav ? score - FAVORITE_SCORE_BOOST : score, isFav, index: -1 })
           }
@@ -2130,29 +2102,18 @@ window.__ModuleLoader__.load({
           return { grouped: true, sections, rows }
         }
         if (pane === FAVORITES_PANE) {
-          if (favoriteKeys.size === 0) {
-            return { grouped: false, sections: EMPTY_ARRAY, rows: EMPTY_ARRAY }
-          }
           const rows = []
-          if (favoriteKeys.size * 4 < catalogIndex.count) {
-            const rowByKey = ensureRowByKey(catalogIndex)
-            for (const key of favoriteKeys) {
-              const row = rowByKey.get(key)
-              if (row !== undefined) rows.push(row)
-            }
-            if (rows.length > 1) rows.sort((a, b) => a.flatIndex - b.flatIndex)
-          } else {
-            const allRows = ensureAllRows(catalogIndex)
-            for (let i = 0; i < allRows.length; i += 1) {
-              const row = allRows[i]
-              if (favoriteKeys.has(row.key)) rows.push(row)
+          for (const provider of catalogIndex.providers) {
+            if (!favSnap.providers.has(provider.id)) continue
+            for (const row of ensureProviderRows(provider)) {
+              if (favoriteKeys.has(rowKey(row))) rows.push(row)
             }
           }
           return { grouped: false, sections: EMPTY_ARRAY, rows }
         }
         const provider = catalogIndex.providerMetaById.get(pane)
         const groupRows = provider ? ensureProviderRows(provider) : EMPTY_ARRAY
-        if (favoriteKeys.size === 0 || groupRows.length <= 1) {
+        if (!favSnap.providers.has(pane) || groupRows.length <= 1) {
           return { grouped: false, sections: EMPTY_ARRAY, rows: groupRows }
         }
         // Single-pass stable partition: favorites first, then non-favorites.
@@ -2160,7 +2121,7 @@ window.__ModuleLoader__.load({
         let rest = null
         for (let i = 0; i < groupRows.length; i += 1) {
           const row = groupRows[i]
-          if (favoriteKeys.has(row.key)) {
+          if (favoriteKeys.has(rowKey(row))) {
             if (favs === null) {
               favs = [row]
               if (i > 0) rest = groupRows.slice(0, i)
@@ -2174,7 +2135,7 @@ window.__ModuleLoader__.load({
         }
         const rows = favs === null ? groupRows : (rest === null ? favs : favs.concat(rest))
         return { grouped: false, sections: EMPTY_ARRAY, rows }
-      }, [catalogIndex, effortPane, favoriteKeys, normalizedQuery, pane, searching])
+      }, [catalogIndex, effortPane, favSnap, favoriteKeys, normalizedQuery, pane, searching])
 
       const effortChoices = useMemo(() => {
         if (!hasEfforts) return EMPTY_ARRAY
@@ -2799,7 +2760,7 @@ window.__ModuleLoader__.load({
       }, [searchRef])
 
       const renderModelRow = (row, index) => {
-        const isFavorite = favoriteKeys.has(row.key)
+        const isFavorite = favoriteKeys.has(rowKey(row))
         const isSelected = current !== null
           && current.provider === row.provider
           && current.model === row.model.id
@@ -2807,7 +2768,7 @@ window.__ModuleLoader__.load({
         const disabled = modelDisabled(row.provider, unavailable)
         const meta = catalogIndex.providerMetaById.get(row.provider)
         return h(ModelRow, {
-          key: row.key,
+          key: rowKey(row),
           rowRef: restoreFocusRef,
           row,
           index,
@@ -3103,9 +3064,9 @@ window.__ModuleLoader__.load({
      * while closed, subscribing narrowly to its own provider's icon/brand/status.
      */
     function ModelPickerSeat({
-      locked, directory, source, select, favorites, providerIcons, providerBrands, routable, t,
+      locked, directory, select, favorites, providerIcons, providerBrands, routable, t,
     }) {
-      useEffect(() => routable.mount(source), [source, routable])
+      useEffect(() => routable.mount(directory), [directory, routable])
       const state = useSnapshot(directory)
       const groups = state.groups
       const current = state.current
@@ -3184,8 +3145,8 @@ window.__ModuleLoader__.load({
         // Loading can unmount Retry. Keep Escape in the dialog without refocusing on completion.
         if (event.currentTarget === document.activeElement) panelRef.current?.focus({ preventScroll: true })
         lastActionRef.current = 'load'
-        void routable.load(source, true)
-      }, [routable, source])
+        void routable.load(true)
+      }, [routable])
 
       const close = useCallback((restoreFocus) => {
         setOpen(false)
@@ -3199,9 +3160,9 @@ window.__ModuleLoader__.load({
         setInitialPane(hasFavs ? FAVORITES_PANE : current?.provider)
         setOpen(true)
         lastActionRef.current = 'load'
-        void routable.load(source)
+        void routable.load()
         providerBrands.load()
-      }, [current, favorites, providerBrands, routable, source])
+      }, [current, favorites, providerBrands, routable])
 
       /** What the trigger click and the toggle chord both do. */
       const toggle = useCallback(() => {
@@ -3670,13 +3631,10 @@ body[data-ds-dark-theme] [data-t3mp-icon-theme="light"] { display: none; }
     // ------------------------------------------------------------------ apply
 
     /**
-     * Required client services: the seat registry, locale, the model faces, and
-     * the remote namespaces. `remote.session` is listed because
-     * `modelDirectories.directoryFor` runs behind the caller-context tracker,
-     * and hosts before the catalog migration use it for availability.
-     * Look up `remote.models` optionally so those hosts can still mount the picker.
+     * Required client services: the seat registry, locale, session info,
+     * the shared model directory service, and remote host events.
      */
-    const inject = ['slots', 'locale', 'sessions', 'modelDirectories', 'remote', 'remote.session']
+    const inject = ['slots', 'locale', 'sessions', 'modelDirectories', 'remote']
 
     /**
      * Client plugin body: register the plugin's dictionaries and shadow the
@@ -3776,7 +3734,6 @@ body[data-ds-dark-theme] [data-t3mp-icon-theme="light"] { display: none; }
             binding = {
               available,
               directory: directory.store,
-              source: directory,
               select: selection => available
                 ? directory.select(selection)
                 : Promise.resolve(undefined),

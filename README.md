@@ -6,7 +6,7 @@
 
 ![展开的模型选择器，显示收藏、提供方和推理强度（示例配置）](https://raw.githubusercontent.com/WUZICANGJIE/dsh-t3-model-picker/main/docs/images/overview.png)
 
-## 安装
+## 安装（DSH Web 0.4）
 
 如果装过包名为 `dsh-t3-model-picker` 的上游版或旧版，请先运行 `dsh plugin --profile web remove dsh-t3-model-picker`，避免两个选择器同时生效。
 
@@ -14,12 +14,12 @@
 dsh plugin --profile web add @wuzicangjie/dsh-t3-model-picker
 ```
 
-重启 DSH，刷新网页。
+刷新 DSH 网页。
 
 ## 开始使用
 
 1. 点输入框下方的模型名称。输入关键词搜索，点星标收藏常用模型。
-2. 选择模型和推理强度。选「默认」可以清除已保存的档位。如果原档位不再可用，选择器也会跟随默认值。
+2. 点选模型立即生效。选好推理强度或按 `Esc` 关闭菜单。选「默认」可以清除已保存的档位。如果原档位不再可用，选择器也会跟随默认值。
 3. 打开 **插件 → T3 模型选择器 → 设置**，展开提供方或搜索模型，就能管理收藏、清除已保存的推理强度。点提供方旁的「更换图标」可选用本地图片（PNG、JPEG 或 WebP，最大 2 MiB）。
 
 模型列表默认缓存 5 分钟。到期时，如果菜单开着，列表会在后台刷新；如果菜单已关闭，下次打开时再刷新。你也可以在插件设置里调整缓存时间或立即刷新。

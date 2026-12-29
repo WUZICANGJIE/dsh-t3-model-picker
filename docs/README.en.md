@@ -6,7 +6,7 @@ Search, star and switch models in the [DeepSeek Harness](https://github.com/deep
 
 ![Open model picker with favorites, providers and reasoning effort in a sample setup](images/overview.png)
 
-## Install
+## Install (DSH Web 0.4)
 
 If you installed the upstream picker or an earlier build named `dsh-t3-model-picker`, run `dsh plugin --profile web remove dsh-t3-model-picker` first to avoid running two pickers.
 
@@ -14,12 +14,12 @@ If you installed the upstream picker or an earlier build named `dsh-t3-model-pic
 dsh plugin --profile web add @wuzicangjie/dsh-t3-model-picker
 ```
 
-Restart DSH and reload the page.
+Reload DSH Web.
 
 ## Get started
 
 1. Click the model name below the composer. Type to search or star a model to keep it handy.
-2. Choose a model and a reasoning effort. Select **Default** to clear the saved level. The picker also falls back to the default if that level is no longer available.
+2. Selecting a model applies it immediately. Choose a reasoning effort or press `Esc` to close the picker. Select **Default** to clear the saved level. The picker also falls back to the default if that level is no longer available.
 3. Open **Plugins → T3 Model Picker → Settings**. Expand a provider or search for a model to manage favorites and clear saved reasoning levels. Click **Change icon** next to a provider to choose a local PNG, JPEG or WebP image up to 2 MiB.
 
 The picker caches the model list for 5 minutes by default. When the cache expires, the list refreshes in the background if the picker is open, or the next time you open it. You can change the interval or refresh the list immediately in the plugin settings.
