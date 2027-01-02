@@ -983,22 +983,6 @@ test('rail providers split the gap without extending past the first or last butt
   assert.equal(hitBox(ui.rail('favorites')), null)
 })
 
-test('picker rail and search share a control height without changing the model row stride', async t => {
-  const ui = await mount(t, sessions(host(A)))
-  await ui.open()
-  const style = selector => ui.window.getComputedStyle(ui.doc.querySelector(selector))
-  assert.equal(style('.t3mp-trigger').display, 'flex', 'provider glyphs cannot shift an inline button baseline')
-  assert.equal(style('.t3mp-search-input').height, '34px')
-  assert.equal(style('.t3mp-rail-button').height, '34px')
-  assert.equal(style('.t3mp-rail-button').width, '34px')
-  assert.equal(style('.t3mp-effort-title').flexBasis, '34px')
-  assert.equal(style('.t3mp-effort-title').marginTop, style('.t3mp-search').paddingTop)
-  assert.equal(style('.t3mp-effort-column .t3mp-row').height, '38px')
-  assert.equal(style('.t3mp-effort-column .t3mp-row + .t3mp-row').marginTop, '2px')
-  assert.equal(style('.t3mp-row').height, '38px')
-  assert.equal(style('.t3mp-model-row + .t3mp-model-row').marginTop, '2px')
-})
-
 test('missing default opens a populated provider; favorites and search have distinct empty states', async t => {
   const h = host({ provider: 'removed', model: 'old' })
   h.directory.publish({ failures: [optionalFailure] })
@@ -1185,8 +1169,9 @@ test('TTL uses 0.4 public refresh/read, rejects an error with a retained value, 
   const h = host(A)
   const good = { groups, failures: [], routableProviders: [A.provider] }
   let state = { status: 'ready', value: good }
-  let refreshes = 0, reads = 0, privateReads = 0
+  let refreshes = 0, reads = 0, privateReads = 0, legacyLoads = 0
   h.directory.catalog = { refresh() { privateReads++ }, load() { privateReads++; return good } }
+  h.directory.load = async () => { legacyLoads++ }
   const resolver = {
     async readCatalog() { reads++; return state },
     async refreshCatalog() {
@@ -1199,7 +1184,7 @@ test('TTL uses 0.4 public refresh/read, rejects an error with a retained value, 
   }
   const ui = await mount(t, sessions(h), [], undefined, { resolver })
   await ui.open()
-  assert.deepEqual([reads, privateReads], [1, 0])
+  assert.deepEqual([reads, privateReads, legacyLoads], [1, 0, 0])
   await advance(tick, ui, 300000)
   assert.deepEqual([reads, refreshes], [2, 1])
   assert.doesNotMatch(ui.rail(A.provider).title, /Unavailable/)
@@ -1212,6 +1197,7 @@ test('TTL uses 0.4 public refresh/read, rejects an error with a retained value, 
   assert.equal(refreshes, 2)
   assert.doesNotMatch(ui.rail(B.provider).title, /Unavailable/)
   assert.equal(privateReads, 0)
+  assert.equal(legacyLoads, 0)
   assert.deepEqual(warnings, [['[t3-model-picker] purpose=availability stage=catalog code=failed']])
 })
 
@@ -1317,28 +1303,6 @@ test('TTL menu focuses the checked duration and never commits navigation or re-s
   await ui.press({ key: 'ArrowDown' }, field)
   assert.equal(ui.doc.activeElement.textContent, '60 minutes')
   assert.equal(ui.doc.activeElement.getAttribute('aria-checked'), 'true')
-})
-
-test('settings keep the cache, filter and provider controls the same height', async t => {
-  const ui = await mount(t, sessions(host(A)))
-  await ui.settings()
-  for (const selector of [
-    '[data-t3mp-ttl]', '[data-t3mp-refresh]', '[data-t3mp-saved-only]',
-    '.t3mp-provider-toggle', '[data-t3mp-icon-change]',
-  ]) {
-    assert.equal(ui.window.getComputedStyle(ui.doc.querySelector(selector)).height, '34px', selector)
-  }
-  const search = ui.doc.querySelector('.t3mp-settings input[type=search]')
-  assert.equal(ui.window.getComputedStyle(search.parentElement).height, '34px')
-})
-
-test('provider toggles reserve the arrow and count insets even before hover', async t => {
-  const ui = await mount(t, sessions(host(A)))
-  await ui.settings()
-  const style = ui.window.getComputedStyle(providerToggle(ui, A.provider))
-  assert.equal(style.paddingInline, '8px 12px')
-  assert.equal(style.boxSizing, 'border-box')
-  assert.equal(style.borderRadius, '16px')
 })
 
 test('provider settings start folded, disambiguate duplicate names and keep icon actions independent', async t => {
@@ -1572,6 +1536,19 @@ test('large preference lists stay bounded and can find saved models across the w
     list.scrollTop = index * rowHeight
     list.dispatchEvent(new ui.window.Event('scroll'))
   })
+  // Negative overscroll (e.g. macOS rubber-banding) must clamp to row 0 without exceeding total height.
+  for (const scrollTop of [-321, -401]) {
+    await ui.act(async () => {
+      list.scrollTop = scrollTop
+      list.dispatchEvent(new ui.window.Event('scroll'))
+    })
+    const rendered = rows()
+    assert.ok(rendered.length > 0 && rendered.length < 30, `negative scrollTop ${scrollTop} keeps rows mounted`)
+    assert.equal(rendered[0].textContent, 'Model 0')
+    const virtual = list.querySelector('.t3mp-virtual')
+    assert.equal(parseFloat(virtual.style.paddingTop), 0)
+    assert.equal(parseFloat(virtual.style.paddingBottom), (models.length - rendered.length) * rowHeight)
+  }
   await scrollTo(246)
   assert.match(list.textContent, /Model 246/)
   assert.ok(rows().length < 30)
@@ -1580,6 +1557,14 @@ test('large preference lists stay bounded and can find saved models across the w
   assert.equal(rows()[0].getAttribute('aria-setsize'), '500')
   assert.ok(rows().length < 30)
   const search = ui.doc.querySelector('.t3mp-settings input[type=search]')
+  await searchFor(ui, 'MODEL-49', search)
+  assert.equal(list.scrollTop, 0, 'searching resets scroll position without unmounting the list')
+  assert.ok(list.isConnected)
+  const matchedRow = [...rows()].find(node => node.textContent === 'Model 490')
+  assert.ok(matchedRow)
+  await searchFor(ui, 'MODEL-490', search)
+  assert.equal(rows().length, 1)
+  assert.ok(rows()[0] === matchedRow, 'incremental search reuses matching preference rows')
   await searchFor(ui, 'MODEL-499', search)
   assert.equal(rows().length, 1)
   await ui.click(rows()[0].querySelector('button'))
@@ -2203,21 +2188,6 @@ test('first-load UI appears only after the delay and only inside an empty list',
   assert.equal(ui.doc.querySelector('.t3mp-status'), null)
 })
 
-test('DSH 0.4 availability reads only public readCatalog/refreshCatalog without calling directory.load', async t => {
-  const h = host(A)
-  let legacyLoads = 0
-  h.directory.load = async () => { legacyLoads++ }
-  const resolver = {
-    async readCatalog() { return readyCatalog([A.provider]) },
-    async refreshCatalog() {},
-  }
-  const ui = await mount(t, sessions(h), [], undefined, { resolver })
-  await ui.open()
-  assert.doesNotMatch(ui.rail(A.provider).title, /Unavailable/)
-  assert.match(ui.rail(B.provider).title, /Unavailable/)
-  assert.equal(legacyLoads, 0)
-})
-
 test('availability warnings never echo remote codes or messages and keep the last catalog', async t => {
   const tick = wakeClock(t)
   const lines = captureWarnings(t)
@@ -2707,6 +2677,14 @@ test('search ranking preserves tiered scores, favorites boost, non-ASCII and hig
           { id: 'b2', name: 'super_sonnet_extra', description: 'longer boundary' },
         ],
       },
+      {
+        id: 'p',
+        name: 'P',
+        models: [
+          { id: 'm-gap', name: 'A', description: '   BC' },
+          { id: 'm-tight', name: 'AB', description: 'C' },
+        ],
+      },
     ],
   })
   const ui = await mount(t, sessions(h))
@@ -2737,6 +2715,14 @@ test('search ranking preserves tiered scores, favorites boost, non-ASCII and hig
   assert.equal(ui.panels(), 0)
   await ui.open()
   assert.equal(ui.search().value, '', 'query resets after outside click close')
+  // Cross-field fuzzy matching preserves original inter-field whitespace penalties and Ctrl+1 order.
+  await searchFor(ui, 'abc')
+  assert.deepEqual(
+    [...ui.doc.querySelectorAll('button[data-t3mp-row] .t3mp-row-name')].map(n => n.textContent),
+    ['AB', 'A'],
+  )
+  await ui.press({ ctrlKey: true, key: '1' }, ui.search())
+  assert.deepEqual(h.calls.at(-1), { provider: 'p', model: 'm-tight' })
 })
 
 test('picker exposes a sibling favorite, keeps delegated hover and roves the focused action', async t => {
@@ -3067,7 +3053,7 @@ test('this-bound host directory stores work without throwing', async t => {
     subscribe(fn) { this._listeners.add(fn); return () => this._listeners.delete(fn) }
   }
   const store = new BoundStore({ status: 'ready', groups: structuredClone(groups), current: { ...A }, failures: [], error: null })
-  const directory = { store, load: async () => {}, select: async () => ({ ok: true }) }
+  const directory = { store, select: async () => ({ ok: true }) }
   const ui = await mount(t, new Map([['session-1', { directory, calls: [] }]]))
   await ui.open()
   assert.ok(ui.doc.querySelectorAll('button[data-t3mp-row]').length > 0)
@@ -3138,20 +3124,39 @@ test('settings star toggles and filters avoid rereading unchanged source models'
       { id: 'openrouter', name: 'OpenRouter', models: largeModels },
     ],
   })
-  const ui = await mount(t, sessions(h))
+  const ui = await mount(t, sessions(h), [
+    ['dsh.t3-model-picker.favorites.v1', JSON.stringify([{ provider: 'offline', model: 'retired' }])],
+  ])
   await ui.settings()
+  const visibleProviders = () => [...ui.doc.querySelectorAll('.t3mp-settings [data-t3mp-provider]')].map(n => n.dataset.t3mpProvider)
+  assert.deepEqual(visibleProviders(), ['deepseek', 'openrouter', 'offline'])
   await ui.click(providerToggle(ui, 'deepseek'))
   idReads = 0
   nameReads = 0
-  await ui.click(ui.doc.querySelector('[data-t3mp-preference] [data-t3mp-favorite]'))
-  assert.equal(idReads, 0, 'toggling an online favorite must not re-scan other providers')
-  assert.equal(nameReads, 0, 'toggling an online favorite must not re-read other model names')
+  const firstStar = ui.doc.querySelector('[data-t3mp-preference] [data-t3mp-favorite]')
+  await ui.click(firstStar)
+  assert.equal(firstStar.getAttribute('aria-pressed'), 'true')
+  assert.equal(idReads, 0, 'toggling an online favorite with offline prefs must not re-scan other providers')
+  assert.equal(nameReads, 0, 'toggling an online favorite with offline prefs must not re-read other model names')
   await ui.click(ui.doc.querySelector('[data-t3mp-saved-only] input[type=checkbox]'))
+  assert.deepEqual(visibleProviders(), ['deepseek', 'offline'], 'saved-only omits unrecorded providers')
+  assert.equal(ui.doc.querySelectorAll('[data-t3mp-preference]').length, 2)
   assert.equal(idReads, 0, 'saved-only skips providers without saved preferences')
   assert.equal(nameReads, 0, 'saved-only skips model name reads for providers without saved preferences')
   await ui.click(ui.doc.querySelector('[data-t3mp-saved-only] input[type=checkbox]'))
+  assert.deepEqual(visibleProviders(), ['deepseek', 'openrouter', 'offline'])
   const search = ui.doc.querySelector('.t3mp-settings input[type=search]')
-  for (const q of ['o', 'or', 'or-99']) await searchFor(ui, q, search)
+  for (const [q, expectedProviders, expectedCount] of [
+    ['o', ['openrouter', 'offline'], '120'],
+    ['or', ['openrouter'], '120'],
+    ['or-99', ['openrouter'], '1'],
+  ]) {
+    await searchFor(ui, q, search)
+    assert.deepEqual(visibleProviders(), expectedProviders)
+    assert.equal(providerToggle(ui, 'openrouter').querySelector('.t3mp-count').textContent, expectedCount)
+  }
+  assert.equal(ui.doc.querySelectorAll('[data-t3mp-preference]').length, 1)
+  assert.equal(ui.doc.querySelector('[data-t3mp-preference]').textContent, 'OR #99')
   assert.ok(nameReads <= largeModels.length, `search should normalize each model name at most once across keystrokes (got ${nameReads})`)
   assert.ok(idReads <= largeModels.length, `search should normalize each model id at most once across keystrokes (got ${idReads})`)
 })

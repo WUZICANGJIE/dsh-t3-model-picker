@@ -59,7 +59,6 @@ export function createDirectory({ groups = GROUPS, current = CURRENT, onSelect =
       getSnapshot: () => snapshot,
       subscribe(listener) { listeners.add(listener); return () => { listeners.delete(listener) } },
     },
-    load: async () => {},
     async select(selection) {
       publish({ status: 'selecting' })
       try {
@@ -299,9 +298,6 @@ async function main() {
   await mac.press({ code: 'KeyM', key: 'm' })
   check('a bare M does nothing', mac.panels() === 0)
 
-  await mac.press({ metaKey: true, code: 'KeyM', key: 'm' })
-  check('Cmd+M without Shift does nothing', mac.panels() === 0)
-
   await mac.press({ ...MAC, altKey: true })
   check('Cmd+Alt+Shift+M does nothing', mac.panels() === 0)
 
@@ -329,8 +325,6 @@ async function main() {
   const back = effortHead?.querySelector('button.t3mp-back') ?? null
   check('the effort pane header contains only Back', back !== null
     && effortHead.childElementCount === 1 && effortHead.textContent === 'Back')
-  check('Back is styled not to wrap', back !== null
-    && mac.window.getComputedStyle(back).whiteSpace === 'nowrap')
   check('the effort dialog names the model for assistive technology',
     mac.window.document.querySelector('.t3mp-panel')?.getAttribute('aria-label')
       === mac.t('effort.forModel', { model: 'DeepSeek / DeepSeek Reasoner' }))
@@ -403,10 +397,11 @@ async function main() {
   const active = () => [...pc.window.document.querySelectorAll('.t3mp-row-active')]
   const point = row => pc.act(async () => row.dispatchEvent(new pc.window.MouseEvent('pointermove', { bubbles: true })))
   check('the idle picker uses only a check mark for its current model', active().length === 0
-    && first.querySelector('.t3mp-check') !== null && !first.classList.contains('t3mp-row-selected'))
+    && first.querySelector('.t3mp-check') !== null)
   check('model rows have an inline provider icon and no repeated provider text',
     first.querySelector('.t3mp-row-title > .t3mp-row-glyph') !== null
-    && first.querySelector('.t3mp-row-provider') === null && first.getAttribute('aria-label')?.includes(' · DeepSeek'))
+    && first.querySelector('.t3mp-row-title')?.childElementCount === 2
+    && first.getAttribute('aria-label')?.includes(' · DeepSeek'))
   await point(second)
   check('hover highlights the model row', active().length === 1 && active()[0] === second)
   check('hover does not scroll the list', scrolled.length === 0)

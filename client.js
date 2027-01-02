@@ -504,13 +504,15 @@ window.__ModuleLoader__.load({
       const efforts = new Map()
       try {
         const storage = window.localStorage
-        for (const key of Object.keys(storage)) {
-          if (!key.startsWith(EFFORT_PREFIX)) continue
+        for (let i = 0; i < storage.length; i += 1) {
+          const key = storage.key(i)
+          if (key === null || !key.startsWith(EFFORT_PREFIX)) continue
           const id = key.slice(EFFORT_PREFIX.length)
           let pair
           try { pair = JSON.parse(id) } catch { continue }
-          if (!Array.isArray(pair) || pair.length !== 2 || !pair.every(part => typeof part === 'string')
-            || key !== effortKey(...pair)) continue
+          if (!Array.isArray(pair) || pair.length !== 2
+            || typeof pair[0] !== 'string' || typeof pair[1] !== 'string'
+            || key !== effortKey(pair[0], pair[1])) continue
           const level = storage.getItem(key)
           if (level) efforts.set(id, { provider: pair[0], model: pair[1], level })
         }
@@ -572,12 +574,17 @@ window.__ModuleLoader__.load({
       }
     }
 
+    const routeKey = (provider, model) => `${provider}\u0000${model}`
+
     function makeFavoritesSnapshot(list) {
       const keys = new Set()
+      const providers = new Set()
       for (let i = 0; i < list.length; i += 1) {
-        keys.add(`${list[i].provider}\u0000${list[i].model}`)
+        const item = list[i]
+        keys.add(routeKey(item.provider, item.model))
+        providers.add(item.provider)
       }
-      return { list, keys, providers: new Set(list.map(item => item.provider)) }
+      return { list, keys, providers }
     }
 
     /** Favorites as one subscribable value, persisted to localStorage per toggle. */
@@ -596,7 +603,7 @@ window.__ModuleLoader__.load({
          * @param model - the provider-owned model id.
          */
         toggle(provider, model) {
-          const key = `${provider}\u0000${model}`
+          const key = routeKey(provider, model)
           const nextList = value.keys.has(key)
             ? value.list.filter(entry => !(entry.provider === provider && entry.model === model))
             : [...value.list, { provider, model }]
@@ -1111,6 +1118,10 @@ window.__ModuleLoader__.load({
     const EFFORT_CHEVRON_EL = h(IconChevronRightOutlineRegular, { className: 't3mp-effort-chevron' })
     const BACK_CHEVRON_EL = h(IconChevronLeftOutlineRegular)
     const ROW_CHECK_EL = h(IconCheckOutlineRegular, { className: 't3mp-check' })
+    const BADGE_WARNING_ICON_EL = h(IconWarningOutlineRegular, { size: 14 })
+    const TOAST_WARNING_ICON_EL = h(IconWarningOutlineRegular)
+    const TTL_ARROW_ICON_EL = h(IconChevronDownOutlineRegular, { size: 16, 'aria-hidden': true, className: 't3mp-ttl-arrow' })
+    const TTL_CHECK_ICON_EL = h(IconCheckOutlineRegular, { size: 14, 'aria-hidden': true })
     const JUMP_SHORTCUTS = JUMP_LABELS.map((_, index) => `${IS_COMMAND_PLATFORM ? 'Meta' : 'Control'}+${index + 1}`)
     const JUMP_HINTS = JUMP_LABELS.map(label => h(ShortcutKeys, { keys: [label] }))
     const ROW_STAR_ON_EL = makeStarIcon(true, 't3mp-star-icon')
@@ -1293,7 +1304,8 @@ window.__ModuleLoader__.load({
         h('div', { className: 't3mp-setting-row' },
           h(Button, {
             size: 'sm', className: 't3mp-provider-toggle', 'aria-expanded': expanded,
-            title: name, 'aria-label': `${name} · ${countLabel}`, disabled: !count, onClick: onToggle,
+            title: name, 'aria-label': `${name} · ${countLabel}`, disabled: !count,
+            onClick: () => onToggle(provider.id),
           },
             expanded ? CHEVRON_CLOSED_EL : EFFORT_CHEVRON_EL,
             h(ProviderGlyph, {
@@ -1367,23 +1379,74 @@ window.__ModuleLoader__.load({
     const PROVIDERS_PER_PAGE = 8
     const PREFERENCE_HEIGHT = 40
     const PREFERENCE_VISIBLE = 6
+    const PREFERENCE_OVERSCAN = 3
+    const PREFERENCE_LIST_STYLE = Object.freeze({ maxHeight: PREFERENCE_VISIBLE * PREFERENCE_HEIGHT })
+    const PREFERENCE_ROW_STYLE = Object.freeze({ height: PREFERENCE_HEIGHT })
     const EFFORT_LABELS = new Set(['low', 'medium', 'high', 'minimal', 'xhigh', 'max', 'none', 'off'])
 
+    const prefKey = row => row.id ??= JSON.stringify([row.provider, row.model])
+    const prefFavKey = row => row.favKey ??= routeKey(row.provider, row.model)
+    const prefNormName = row => row.normName ??= normalize(row.name)
+    const prefNormModel = row => row.normModel ??= normalize(row.model)
+
+    function makePreferenceRow(provider, model, name = model) {
+      return { id: null, favKey: null, provider, model, name, normName: null, normModel: null }
+    }
+
+    const PreferenceRow = memo(function PreferenceRow({
+      row, id, count, posInSet, favorite, favLabel, effortPrefix, effortLabel,
+      clearText, clearLabel, ambiguous, onFavorite, onClear,
+    }) {
+      const { provider, model, name } = row
+      const route = `${provider} / ${model}`
+      return h('div', {
+        className: 't3mp-setting-row', 'data-t3mp-preference': id, style: PREFERENCE_ROW_STYLE,
+        role: 'listitem', 'aria-setsize': count, 'aria-posinset': posInSet,
+      },
+        h(Button, {
+          size: 'sm', 'data-t3mp-favorite': '', 'aria-pressed': favorite,
+          'aria-label': `${favLabel} · ${route}`, title: favLabel,
+          onClick: event => onFavorite(event.currentTarget, provider, model),
+        }, favorite ? ROW_STAR_ON_EL : ROW_STAR_OFF_EL),
+        h('span', { className: 't3mp-grow', title: name === model ? route : `${name} · ${route}` },
+          ambiguous ? `${name} (${model})` : name),
+        effortLabel ? h('span', { className: 't3mp-saved-level', title: effortPrefix + effortLabel },
+          h('span', null, effortPrefix), effortLabel) : null,
+        effortLabel ? h(Button, {
+          size: 'sm', 'data-t3mp-clear': '', 'aria-label': clearLabel,
+          onClick: event => onClear(event.currentTarget, provider, model),
+        }, clearText) : null,
+      )
+    })
+
     // Fixed-height, single-line rows keep the scrollbar independent of which models have overrides.
-    function PreferenceList({ group, favorites, saved, efforts, onEdit, t }) {
+    function PreferenceList({ filterKey, group, favorites, saved, efforts, onEdit, t }) {
       const { rows, names } = group
       const count = rows.length
       const [first, setFirst] = useState(0)
-      const maxHeight = PREFERENCE_VISIBLE * PREFERENCE_HEIGHT
-      const top = Math.min(first, Math.max(0, count - PREFERENCE_VISIBLE)) * PREFERENCE_HEIGHT
-      const { start, end } = computeRange(top, { count, stride: PREFERENCE_HEIGHT }, maxHeight, 0)
+      const clampedFirst = Math.max(0, Math.min(first, count - PREFERENCE_VISIBLE))
+      const start = count === 0 ? 0 : Math.max(0, clampedFirst - PREFERENCE_OVERSCAN)
+      const end = count === 0 ? 0 : Math.min(count, clampedFirst + PREFERENCE_VISIBLE + PREFERENCE_OVERSCAN)
       const listRef = useRef(null)
       const pendingFocus = useRef(null)
+      useLayoutEffect(() => {
+        pendingFocus.current = null
+        if (listRef.current && listRef.current.scrollTop !== 0) listRef.current.scrollTop = 0
+        setFirst(0)
+      }, [filterKey])
       useLayoutEffect(() => {
         if (pendingFocus.current === null) return
         listRef.current.querySelector(pendingFocus.current)?.focus()
         pendingFocus.current = null
       }, [first])
+      const onFavorite = useCallback(
+        (button, provider, model) => onEdit(button, favorites.toggle(provider, model)),
+        [favorites, onEdit],
+      )
+      const onClear = useCallback(
+        (button, provider, model) => onEdit(button, rememberEffort({ provider, model })),
+        [onEdit],
+      )
       function navigate(event) {
         if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
         const row = event.target.closest('[aria-posinset]')
@@ -1410,73 +1473,117 @@ window.__ModuleLoader__.load({
           setFirst(index)
         }
       }
-      const renderRow = ({ id, provider, model, name }, index) => {
-        const favorite = saved.keys.has(`${provider}\u0000${model}`)
-        const level = efforts?.get(id)?.level
-        const route = `${provider} / ${model}`
-        const action = t(favorite ? 'favorite.remove' : 'favorite.add')
-        const label = EFFORT_LABELS.has(level) ? t(`settings.${level}`) : level
-        return h('div', {
-          key: id, className: 't3mp-setting-row', 'data-t3mp-preference': id, style: { height: PREFERENCE_HEIGHT },
-          role: 'listitem', 'aria-setsize': count, 'aria-posinset': start + index + 1,
-        },
-          h(Button, {
-            size: 'sm', 'data-t3mp-favorite': '', 'aria-pressed': favorite,
-            'aria-label': `${action} · ${route}`, title: action,
-            onClick: event => onEdit(event.currentTarget, favorites.toggle(provider, model)),
-          }, favorite ? ROW_STAR_ON_EL : ROW_STAR_OFF_EL),
-          h('span', { className: 't3mp-grow', title: name === model ? route : `${name} · ${route}` },
-            names.get(name) > 1 && name !== model ? `${name} (${model})` : name),
-          level ? h('span', { className: 't3mp-saved-level', title: t('settings.effort') + label },
-            h('span', null, t('settings.effort')), label) : null,
-          level ? h(Button, {
-            size: 'sm', 'data-t3mp-clear': '', 'aria-label': t('settings.clearFor', { name: route }),
-            onClick: event => onEdit(event.currentTarget, rememberEffort({ provider, model })),
-          }, t('settings.clear')) : null,
-        )
+      const hasFavs = saved.providers.has(group.id)
+      const favAddText = t('favorite.add')
+      const favRemoveText = t('favorite.remove')
+      const effortPrefix = efforts ? t('settings.effort') : ''
+      const clearText = efforts ? t('settings.clear') : ''
+      const items = []
+      for (let i = start; i < end; i += 1) {
+        const row = rows[i]
+        const id = prefKey(row)
+        const favorite = hasFavs && saved.keys.has(prefFavKey(row))
+        const level = efforts ? efforts.get(id)?.level : undefined
+        const effortLabel = level ? (EFFORT_LABELS.has(level) ? t(`settings.${level}`) : level) : undefined
+        items.push(h(PreferenceRow, {
+          key: id,
+          row,
+          id,
+          count,
+          posInSet: i + 1,
+          favorite,
+          favLabel: favorite ? favRemoveText : favAddText,
+          effortPrefix,
+          effortLabel,
+          clearText,
+          clearLabel: level ? t('settings.clearFor', { name: `${row.provider} / ${row.model}` }) : undefined,
+          ambiguous: names.get(row.name) > 1 && row.name !== row.model,
+          onFavorite,
+          onClear,
+        }))
       }
       return h('div', {
         ref: listRef, className: 't3mp-preference-list scrollable', role: 'list', 'aria-label': group.name,
         onKeyDown: navigate,
-        tabIndex: count > PREFERENCE_VISIBLE ? 0 : undefined, style: { maxHeight },
-        onScroll: event => setFirst(Math.floor(event.currentTarget.scrollTop / PREFERENCE_HEIGHT)),
+        tabIndex: count > PREFERENCE_VISIBLE ? 0 : undefined, style: PREFERENCE_LIST_STYLE,
+        onScroll: event => setFirst(Math.max(0, Math.floor(event.currentTarget.scrollTop / PREFERENCE_HEIGHT))),
       }, h('div', {
         className: 't3mp-virtual',
         style: { paddingTop: start * PREFERENCE_HEIGHT, paddingBottom: (count - end) * PREFERENCE_HEIGHT },
-      }, rows.slice(start, end).map(renderRow)))
+      }, items))
     }
 
     // Catalog labels win, but entries left behind by offline providers remain editable.
-    function preferenceGroups(groups, saved, efforts, icons) {
-      const providers = new Map()
+    function buildPreferenceCatalog(groups) {
+      const byId = new Map()
       const providerNames = new Map()
-      function ensure(id, rawName) {
-        if (!providers.has(id)) {
-          const name = displayProviderName(rawName) || id
-          const terms = [id, name, rawName].map(normalize)
-          providers.set(id, { id, name, terms, models: new Map(), names: new Map() })
+      for (const group of groups) {
+        let entry = byId.get(group.id)
+        if (entry === undefined) {
+          const name = displayProviderName(group.name) || group.id
+          entry = {
+            id: group.id, name, terms: [normalize(group.id), normalize(name), normalize(group.name)],
+            models: new Set(), names: new Map(), rows: [], duplicate: false,
+          }
+          byId.set(group.id, entry)
           providerNames.set(name, (providerNames.get(name) ?? 0) + 1)
         }
-        return providers.get(id)
+        for (const model of group.models) {
+          if (entry.models.has(model.id)) continue
+          entry.models.add(model.id)
+          const label = model.name || model.id
+          entry.rows.push(makePreferenceRow(entry.id, model.id, label))
+          entry.names.set(label, (entry.names.get(label) ?? 0) + 1)
+        }
       }
-      function add(group, model, name = model) {
-        if (group.models.has(model)) return
-        const provider = group.id
-        const id = JSON.stringify([provider, model])
-        group.models.set(model, { id, provider, model, name })
-        group.names.set(name, (group.names.get(name) ?? 0) + 1)
+      const rows = [...byId.values()]
+      for (const entry of rows) entry.duplicate = providerNames.get(entry.name) > 1
+      return { rows, byId, providerNames }
+    }
+
+    function mergeOfflinePreferences(catalog, saved, efforts, icons) {
+      let extraModels = null
+      let extraProviders = null
+      const addModel = (provider, model) => {
+        const online = catalog.byId.get(provider)
+        if (online?.models.has(model)) return
+        if (online === undefined) (extraProviders ??= new Set()).add(provider)
+        const map = extraModels ??= new Map()
+        let set = map.get(provider)
+        if (set === undefined) map.set(provider, set = new Set())
+        set.add(model)
       }
-      for (const group of groups) {
-        const provider = ensure(group.id, group.name)
-        for (const model of group.models) add(provider, model.id, model.name || model.id)
+      for (const item of saved.list) addModel(item.provider, item.model)
+      if (efforts) for (const item of efforts.values()) addModel(item.provider, item.model)
+      for (const id of icons.keys()) if (!catalog.byId.has(id)) (extraProviders ??= new Set()).add(id)
+      if (extraModels === null && extraProviders === null) return catalog.rows
+
+      const appendRows = (providerId, added, rows, names) => {
+        for (const model of added) {
+          rows.push(makePreferenceRow(providerId, model))
+          names.set(model, (names.get(model) ?? 0) + 1)
+        }
       }
-      if (saved) for (const item of saved.list) add(ensure(item.provider), item.model)
-      if (efforts) for (const item of efforts.values()) add(ensure(item.provider), item.model)
-      if (icons) for (const id of icons.keys()) ensure(id)
-      const rows = [...providers.values()].map(({ name, models, ...provider }) => ({
-        ...provider, name, duplicate: providerNames.get(name) > 1, rows: [...models.values()],
-      }))
-      return { rows, providers }
+      const result = catalog.rows.map(provider => {
+        const added = extraModels?.get(provider.id)
+        const dup = !provider.duplicate && extraProviders?.has(provider.name)
+        if (!added && !dup) return provider
+        if (!added) return { ...provider, duplicate: true }
+        const rows = provider.rows.slice()
+        const names = new Map(provider.names)
+        appendRows(provider.id, added, rows, names)
+        return { ...provider, duplicate: provider.duplicate || Boolean(dup), rows, names }
+      })
+      if (extraProviders !== null) {
+        for (const id of extraProviders) {
+          const rows = []
+          const names = new Map()
+          const added = extraModels?.get(id)
+          if (added) appendRows(id, added, rows, names)
+          result.push({ id, name: id, terms: [normalize(id)], duplicate: catalog.providerNames.has(id), rows, names })
+        }
+      }
+      return result
     }
 
     function ModelPreferences({ t, groups, favorites, saved, loading, providerIcons, providerBrands }) {
@@ -1500,10 +1607,10 @@ window.__ModuleLoader__.load({
         return () => { effortListeners.delete(refresh); window.removeEventListener('storage', storage) }
       }, [])
       // Clearing an override can remove the button, its row or the entire provider.
-      function onEdit(button, ok) {
+      const onEdit = useCallback((button, ok) => {
         editedRow.current = ok && document.activeElement === button ? button.closest('[data-t3mp-preference]') : null
         setError(!ok)
-      }
+      }, [])
       useLayoutEffect(() => {
         const row = editedRow.current
         editedRow.current = null
@@ -1512,34 +1619,53 @@ window.__ModuleLoader__.load({
           : savedOnlyRef.current?.querySelector('input[type=checkbox]')
         target?.focus()
       }, [saved, efforts])
-      // Favorite and effort changes normally affect only the visible rows. Rebuild the
-      // list only when an offline preference adds a model or provider to the catalog.
-      const catalog = useMemo(() => preferenceGroups(groups), [groups])
-      const providers = useMemo(() => {
-        const missing = item => !catalog.providers.get(item.provider)?.models.has(item.model)
-        if (saved.list.some(missing) || (efforts && [...efforts.values()].some(missing)) ||
-            [...icons.keys()].some(id => !catalog.providers.has(id))) {
-          return preferenceGroups(groups, saved, efforts, icons).rows
-        }
-        return catalog.rows
-      }, [catalog, groups, saved, efforts, icons])
+      const effortProviders = useMemo(() => {
+        const set = new Set()
+        if (efforts) for (const item of efforts.values()) set.add(item.provider)
+        return set
+      }, [efforts])
+      // Favorite and effort changes normally affect only the visible rows. Merge
+      // offline preferences on top of the catalog without rebuilding online groups.
+      const catalog = useMemo(() => buildPreferenceCatalog(groups), [groups])
+      const providers = useMemo(
+        () => mergeOfflinePreferences(catalog, saved, efforts, icons),
+        [catalog, saved, efforts, icons],
+      )
       const needle = normalize(query)
       const filtering = Boolean(needle || savedOnly)
+      const filterKey = `${savedOnly}:${needle}`
       const filtered = useMemo(() => {
         if (!filtering) return providers
-        return providers.flatMap(provider => {
+        const result = []
+        for (let i = 0; i < providers.length; i += 1) {
+          const provider = providers[i]
+          const hasFav = saved.providers.has(provider.id)
+          const hasEff = effortProviders.has(provider.id)
+          if (savedOnly && !hasFav && !hasEff) continue
           const match = !needle || provider.terms.some(term => term.includes(needle))
-          const rows = provider.rows.filter(({ id, model, name }) =>
-            (!savedOnly || saved.keys.has(`${provider.id}\u0000${model}`) || efforts?.has(id)) && (match || normalize(name).includes(needle) || normalize(model).includes(needle)))
-          if (!rows.length && (savedOnly || !match)) return []
-          return [{ ...provider, rows }]
-        })
-      }, [providers, filtering, savedOnly, needle, saved, efforts])
+          if (!savedOnly && match) {
+            result.push(provider)
+            continue
+          }
+          const rows = []
+          const source = provider.rows
+          for (let j = 0; j < source.length; j += 1) {
+            const row = source[j]
+            if (savedOnly && !(hasFav && saved.keys.has(prefFavKey(row)))
+              && !(hasEff && efforts.has(prefKey(row)))) continue
+            if (match || prefNormName(row).includes(needle) || prefNormModel(row).includes(needle)) {
+              rows.push(row)
+            }
+          }
+          if (rows.length > 0) result.push({ ...provider, rows })
+        }
+        return result
+      }, [providers, filtering, savedOnly, needle, saved, efforts, effortProviders])
       function resetMatches() {
-        setFoldedMatches(new Set())
+        setFoldedMatches(prev => prev.size === 0 ? prev : new Set())
         setMatchPage(0)
       }
-      function toggle(id) {
+      const toggle = useCallback(id => {
         const update = filtering ? setFoldedMatches : setExpanded
         update(previous => {
           const next = new Set(previous)
@@ -1547,7 +1673,7 @@ window.__ModuleLoader__.load({
           else next.add(id)
           return next
         })
-      }
+      }, [filtering])
 
       const pages = Math.ceil(filtered.length / PROVIDERS_PER_PAGE)
       const current = Math.min(filtering ? matchPage : page, Math.max(0, pages - 1))
@@ -1590,10 +1716,11 @@ window.__ModuleLoader__.load({
           const open = provider.rows.length > 0 && (filtering ? !foldedMatches.has(provider.id) : expanded.has(provider.id))
           return h(ProviderSettings, {
             key: provider.id, provider, store: providerIcons, custom: icons.get(provider.id),
-            brand: brands.get(provider.id), t, expanded: open,
-            onToggle: () => toggle(provider.id),
+            brand: brands.get(provider.id), t, expanded: open, onToggle: toggle,
           }, open ? h(PreferenceList, {
-            key: `${savedOnly}:${needle}`, group: provider, favorites, saved, efforts, onEdit, t,
+            filterKey, group: provider, favorites, saved,
+            efforts: effortProviders.has(provider.id) ? efforts : null,
+            onEdit, t,
           }) : null)
         }) : h('p', null, t(emptyKey)),
       )
@@ -1602,7 +1729,7 @@ window.__ModuleLoader__.load({
     // The host gives no failure code. Keep providers in use visible in the picker;
     // optional disconnected providers belong in the cache diagnostics instead.
     function relatedProvider(id, routes, catalog, saved) {
-      return routes?.has(id) || catalog.providerMetaById.has(id) || saved.list.some(item => item.provider === id)
+      return routes?.has(id) || catalog.providerMetaById.has(id) || saved.providers.has(id)
     }
 
     function CacheDurationMenu({ t, minutes, onChange }) {
@@ -1655,7 +1782,7 @@ window.__ModuleLoader__.load({
           },
         },
           h('span', { className: 't3mp-ttl-label' }, value),
-          h(IconChevronDownOutlineRegular, { size: 16, 'aria-hidden': true, className: 't3mp-ttl-arrow' }),
+          TTL_ARROW_ICON_EL,
         ),
       }, h('div', { className: 't3mp-ttl-options', role: 'group', 'aria-label': field },
         TTL_OPTIONS.map((count, index) => {
@@ -1670,7 +1797,7 @@ window.__ModuleLoader__.load({
             },
           },
             h('span', { className: 't3mp-ttl-label' }, label(count)),
-            checked ? h(IconCheckOutlineRegular, { size: 14, 'aria-hidden': true }) : null,
+            checked ? TTL_CHECK_ICON_EL : null,
           )
         }),
       ))
@@ -1679,8 +1806,13 @@ window.__ModuleLoader__.load({
     function Preferences({ t, routable, providerIcons, providerBrands, favorites }) {
       const { minutes, phase, requestId, groups, failures } = useSnapshot(routable.settings)
       const saved = useSnapshot(favorites)
-      const other = failures.filter(({ id }) => !routable.settings.isCurrentProvider(id)
-        && !relatedProvider(id, routable.getSnapshot(), getCatalogIndex(groups), saved))
+      let other = EMPTY_ARRAY
+      if (failures.length > 0) {
+        const routes = routable.getSnapshot()
+        const catalog = getCatalogIndex(groups)
+        other = failures.filter(({ id }) => !routable.settings.isCurrentProvider(id)
+          && !relatedProvider(id, routes, catalog, saved))
+      }
       const [storageError, setStorageError] = useState(false)
       const [manualRequest, setManualRequest] = useState(null)
       useEffect(() => { void routable.load() }, [routable])
@@ -1750,7 +1882,7 @@ window.__ModuleLoader__.load({
       return { providers, providerMetaById, count: offset, allRows: null, searchReady: false }
     }
 
-    const rowKey = row => row.key ??= `${row.provider}\u0000${row.model.id}`
+    const rowKey = row => row.key ??= routeKey(row.provider, row.model.id)
 
     function ensureProviderRows(meta) {
       if (meta.rows !== null) return meta.rows
@@ -1793,36 +1925,48 @@ window.__ModuleLoader__.load({
       let lastProvider = null
       let providerNorm = ''
       let providerNameNorm = ''
+      let providerRawSuffix = ''
+      let pm0 = 0
+      let pm1 = 0
+      let pm2 = 0
       for (let i = 0; i < rows.length; i += 1) {
         const row = rows[i]
         if (row.provider !== lastProvider) {
           lastProvider = row.provider
           providerNorm = normalize(row.provider)
           providerNameNorm = normalize(row.providerName)
+          providerRawSuffix = typeof row.provider === 'string' && row.provider.length > 0 ? row.provider : ''
+          if (row.providerName.length > 0) {
+            providerRawSuffix = providerRawSuffix ? `${providerRawSuffix} ${row.providerName}` : row.providerName
+          }
+          maskScratch[0] = 0
+          maskScratch[1] = 0
+          maskScratch[2] = 0
+          if (providerNorm !== '') asciiMasks(providerNorm, maskScratch)
+          if (providerNameNorm !== '') asciiMasks(providerNameNorm, maskScratch)
+          pm0 = maskScratch[0]
+          pm1 = maskScratch[1]
+          pm2 = maskScratch[2]
         }
-        const { model, provider, providerName } = row
-        const { name, description } = model
+        const { name, description } = row.model
         const nameNorm = normalize(name)
         const descNorm = normalize(description)
-        let combinedRaw = ''
-        if (typeof name === 'string' && name.length > 0) combinedRaw = name
+        let combinedRaw = typeof name === 'string' && name.length > 0 ? name : ''
         if (typeof description === 'string' && description.length > 0) {
           combinedRaw = combinedRaw ? `${combinedRaw} ${description}` : description
         }
-        if (typeof provider === 'string' && provider.length > 0) {
-          combinedRaw = combinedRaw ? `${combinedRaw} ${provider}` : provider
-        }
-        if (providerName.length > 0) {
-          combinedRaw = combinedRaw ? `${combinedRaw} ${providerName}` : providerName
+        if (providerRawSuffix !== '') {
+          combinedRaw = combinedRaw ? `${combinedRaw} ${providerRawSuffix}` : providerRawSuffix
         }
         const combined = normalize(combinedRaw)
         row.fields = descNorm === ''
           ? [nameNorm, providerNorm, providerNameNorm, combined]
           : [nameNorm, descNorm, providerNorm, providerNameNorm, combined]
-        maskScratch[0] = 0
-        maskScratch[1] = 0
-        maskScratch[2] = 0
-        asciiMasks(combined, maskScratch)
+        maskScratch[0] = pm0
+        maskScratch[1] = pm1
+        maskScratch[2] = pm2
+        if (nameNorm !== '') asciiMasks(nameNorm, maskScratch)
+        if (descNorm !== '') asciiMasks(descNorm, maskScratch)
         row.m0 = maskScratch[0]
         row.m1 = maskScratch[1]
         row.m2 = maskScratch[2]
@@ -1883,9 +2027,122 @@ window.__ModuleLoader__.load({
       if (row.nextElementSibling?.classList.contains('t3mp-star')) row.nextElementSibling.tabIndex = index
     }
 
+    const defaultVirtualEnd = rowHeight => Math.ceil(DEFAULT_VIEWPORT_HEIGHT / (rowHeight + ROW_GAP)) + VIRTUAL_OVERSCAN
+
+    function searchCatalogRows(catalogIndex, normalizedQuery, favSnap) {
+      ensureSearchIndex(catalogIndex)
+      const tokens = normalizedQuery.split(SPACE_RE)
+      const qMasks = [0, 0, 0]
+      for (let i = 0; i < tokens.length; i += 1) asciiMasks(tokens[i], qMasks)
+      const [qm0, qm1, qm2] = qMasks
+      const allRows = catalogIndex.allRows
+      const scored = []
+      for (let i = 0; i < allRows.length; i += 1) {
+        const row = allRows[i]
+        const score = scoreIndexedRow(row, tokens, qm0, qm1, qm2)
+        if (score === null) continue
+        const isFav = favSnap.providers.has(row.provider) && favSnap.keys.has(rowKey(row))
+        // Reuse the ranked entry in its section and in the virtual window.
+        scored.push({ kind: 'row', row, score: isFav ? score - FAVORITE_SCORE_BOOST : score, isFav, index: -1 })
+      }
+      scored.sort((left, right) => {
+        if (left.score !== right.score) return left.score - right.score
+        if (left.isFav !== right.isFav) return left.isFav ? -1 : 1
+        return left.row.flatIndex - right.row.flatIndex
+      })
+      const sections = []
+      const byProvider = new Map()
+      const rows = new Array(scored.length)
+      for (let i = 0; i < scored.length; i += 1) {
+        const entry = scored[i]
+        entry.index = i
+        const row = entry.row
+        rows[i] = row
+        let section = byProvider.get(row.provider)
+        if (section === undefined) {
+          section = { id: row.provider, name: row.providerName, items: [] }
+          byProvider.set(row.provider, section)
+          sections.push(section)
+        }
+        section.items.push(entry)
+      }
+      return { grouped: true, sections, rows }
+    }
+
+    /** Single-pass stable partition: favorites first, then non-favorites. */
+    function partitionFavorites(groupRows, favoriteKeys) {
+      let favs = null
+      let rest = null
+      for (let i = 0; i < groupRows.length; i += 1) {
+        const row = groupRows[i]
+        if (favoriteKeys.has(rowKey(row))) {
+          if (favs === null) {
+            favs = [row]
+            if (i > 0) rest = groupRows.slice(0, i)
+          } else {
+            favs.push(row)
+          }
+        } else if (favs !== null) {
+          if (rest === null) rest = [row]
+          else rest.push(row)
+        }
+      }
+      return favs === null ? groupRows : (rest === null ? favs : favs.concat(rest))
+    }
+
+    function buildVirtualLayout(listed, rowH, headH) {
+      if (!listed.grouped) {
+        const count = listed.rows.length
+        const stride = rowH + ROW_GAP
+        return {
+          grouped: false,
+          count,
+          stride,
+          rowH,
+          totalHeight: count === 0 ? 0 : count * stride - ROW_GAP,
+        }
+      }
+      const sections = listed.sections
+      const itemCount = listed.rows.length + sections.length
+      const items = new Array(itemCount)
+      const offsets = new Float64Array(itemCount + 1)
+      const rowToFlat = new Int32Array(listed.rows.length)
+      let k = 0
+      let y = 0
+      for (let s = 0; s < sections.length; s += 1) {
+        const section = sections[s]
+        if (s > 0) y += SECTION_GAP
+        offsets[k] = y
+        items[k] = { kind: 'head', section }
+        y += headH
+        k += 1
+        const secItems = section.items
+        for (let r = 0; r < secItems.length; r += 1) {
+          if (r > 0) y += ROW_GAP
+          const entry = secItems[r]
+          offsets[k] = y
+          rowToFlat[entry.index] = k
+          items[k] = entry
+          y += rowH
+          k += 1
+        }
+      }
+      offsets[k] = y
+      return {
+        grouped: true,
+        count: itemCount,
+        items,
+        offsets,
+        rowToFlat,
+        rowH,
+        headH,
+        totalHeight: y,
+      }
+    }
+
     function unavailableBadge(label) {
       return h(Tag, { className: 't3mp-badge', tone: 'warning' },
-        h('span', null, label), h(IconWarningOutlineRegular, { size: 14 }),
+        h('span', null, label), BADGE_WARNING_ICON_EL,
       )
     }
 
@@ -1907,7 +2164,7 @@ window.__ModuleLoader__.load({
           'aria-disabled': disabled || busy || undefined,
           'data-t3mp-row': '',
           'data-t3mp-index': index,
-          className: disabled ? 't3mp-row t3mp-row-disabled' : 't3mp-row',
+          className: 't3mp-row',
           disabled,
         },
           h('span', { className: 't3mp-row-title' },
@@ -2007,7 +2264,7 @@ window.__ModuleLoader__.load({
       }))
       const [virtualRange, setVirtualRange] = useState(() => ({
         start: 0,
-        end: Math.ceil(DEFAULT_VIEWPORT_HEIGHT / (DEFAULT_ROW_HEIGHT + ROW_GAP)) + VIRTUAL_OVERSCAN,
+        end: defaultVirtualEnd(DEFAULT_ROW_HEIGHT),
       }))
 
       const railRef = useRef(null)
@@ -2059,83 +2316,25 @@ window.__ModuleLoader__.load({
 
       /** The rows the results column shows, plus whether they carry provider headings. */
       const listed = useMemo(() => {
-        if (effortPane) {
-          return { grouped: false, sections: EMPTY_ARRAY, rows: EMPTY_ARRAY }
-        }
-        if (searching) {
-          ensureSearchIndex(catalogIndex)
-          const tokens = normalizedQuery.split(SPACE_RE)
-          const qMasks = [0, 0, 0]
-          for (let i = 0; i < tokens.length; i += 1) asciiMasks(tokens[i], qMasks)
-          const [qm0, qm1, qm2] = qMasks
-          const allRows = catalogIndex.allRows
-          const scored = []
-          for (let i = 0; i < allRows.length; i += 1) {
-            const row = allRows[i]
-            const score = scoreIndexedRow(row, tokens, qm0, qm1, qm2)
-            if (score === null) continue
-            const isFav = favSnap.providers.has(row.provider) && favoriteKeys.has(rowKey(row))
-            // Reuse the ranked entry in its section and in the virtual window.
-            scored.push({ kind: 'row', row, score: isFav ? score - FAVORITE_SCORE_BOOST : score, isFav, index: -1 })
-          }
-          scored.sort((left, right) => {
-            if (left.score !== right.score) return left.score - right.score
-            if (left.isFav !== right.isFav) return left.isFav ? -1 : 1
-            return left.row.flatIndex - right.row.flatIndex
-          })
-          const sections = []
-          const byProvider = new Map()
-          const rows = new Array(scored.length)
-          for (let i = 0; i < scored.length; i += 1) {
-            const entry = scored[i]
-            entry.index = i
-            const row = entry.row
-            rows[i] = row
-            let section = byProvider.get(row.provider)
-            if (section === undefined) {
-              section = { id: row.provider, name: row.providerName, items: [] }
-              byProvider.set(row.provider, section)
-              sections.push(section)
-            }
-            section.items.push(entry)
-          }
-          return { grouped: true, sections, rows }
-        }
+        if (effortPane) return { grouped: false, sections: EMPTY_ARRAY, rows: EMPTY_ARRAY }
+        if (normalizedQuery.length > 0) return searchCatalogRows(catalogIndex, normalizedQuery, favSnap)
         if (pane === FAVORITES_PANE) {
           const rows = []
           for (const provider of catalogIndex.providers) {
             if (!favSnap.providers.has(provider.id)) continue
             for (const row of ensureProviderRows(provider)) {
-              if (favoriteKeys.has(rowKey(row))) rows.push(row)
+              if (favSnap.keys.has(rowKey(row))) rows.push(row)
             }
           }
           return { grouped: false, sections: EMPTY_ARRAY, rows }
         }
         const provider = catalogIndex.providerMetaById.get(pane)
         const groupRows = provider ? ensureProviderRows(provider) : EMPTY_ARRAY
-        if (!favSnap.providers.has(pane) || groupRows.length <= 1) {
-          return { grouped: false, sections: EMPTY_ARRAY, rows: groupRows }
-        }
-        // Single-pass stable partition: favorites first, then non-favorites.
-        let favs = null
-        let rest = null
-        for (let i = 0; i < groupRows.length; i += 1) {
-          const row = groupRows[i]
-          if (favoriteKeys.has(rowKey(row))) {
-            if (favs === null) {
-              favs = [row]
-              if (i > 0) rest = groupRows.slice(0, i)
-            } else {
-              favs.push(row)
-            }
-          } else if (favs !== null) {
-            if (rest === null) rest = [row]
-            else rest.push(row)
-          }
-        }
-        const rows = favs === null ? groupRows : (rest === null ? favs : favs.concat(rest))
+        const rows = !favSnap.providers.has(pane) || groupRows.length <= 1
+          ? groupRows
+          : partitionFavorites(groupRows, favSnap.keys)
         return { grouped: false, sections: EMPTY_ARRAY, rows }
-      }, [catalogIndex, effortPane, favSnap, favoriteKeys, normalizedQuery, pane, searching])
+      }, [catalogIndex, effortPane, favSnap, normalizedQuery, pane])
 
       const effortChoices = useMemo(() => {
         if (!hasEfforts) return EMPTY_ARRAY
@@ -2162,58 +2361,10 @@ window.__ModuleLoader__.load({
       // Only virtualize large lists when real browser layout exists (never in jsdom).
       const shouldVirtualize = !effortPane && hasLayout && listed.rows.length > VIRTUAL_THRESHOLD
 
-      const virtualLayout = useMemo(() => {
-        if (!shouldVirtualize) return null
-        const rowH = metrics.rowHeight
-        const headH = metrics.headHeight
-        if (!listed.grouped) {
-          const count = listed.rows.length
-          const stride = rowH + ROW_GAP
-          return {
-            grouped: false,
-            count,
-            stride,
-            rowH,
-            totalHeight: count === 0 ? 0 : count * stride - ROW_GAP,
-          }
-        }
-        const sections = listed.sections
-        const itemCount = listed.rows.length + sections.length
-        const items = new Array(itemCount)
-        const offsets = new Float64Array(itemCount + 1)
-        const rowToFlat = new Int32Array(listed.rows.length)
-        let k = 0
-        let y = 0
-        for (let s = 0; s < sections.length; s += 1) {
-          const section = sections[s]
-          if (s > 0) y += SECTION_GAP
-          offsets[k] = y
-          items[k] = { kind: 'head', section }
-          y += headH
-          k += 1
-          const secItems = section.items
-          for (let r = 0; r < secItems.length; r += 1) {
-            if (r > 0) y += ROW_GAP
-            const entry = secItems[r]
-            offsets[k] = y
-            rowToFlat[entry.index] = k
-            items[k] = entry
-            y += rowH
-            k += 1
-          }
-        }
-        offsets[k] = y
-        return {
-          grouped: true,
-          count: itemCount,
-          items,
-          offsets,
-          rowToFlat,
-          rowH,
-          headH,
-          totalHeight: y,
-        }
-      }, [listed, metrics.headHeight, metrics.rowHeight, shouldVirtualize])
+      const virtualLayout = useMemo(
+        () => shouldVirtualize ? buildVirtualLayout(listed, metrics.rowHeight, metrics.headHeight) : null,
+        [listed, metrics.headHeight, metrics.rowHeight, shouldVirtualize],
+      )
 
 
 
@@ -2296,7 +2447,7 @@ window.__ModuleLoader__.load({
         if (listRef.current !== null && listRef.current.scrollTop !== 0) {
           listRef.current.scrollTop = 0
         }
-        const initialEnd = Math.ceil(DEFAULT_VIEWPORT_HEIGHT / (metrics.rowHeight + ROW_GAP)) + VIRTUAL_OVERSCAN
+        const initialEnd = defaultVirtualEnd(metrics.rowHeight)
         // A new query reconciles the measured window in layout. At the top,
         // keep that range instead of bouncing through the default on each key.
         // For a no-op query or tab click, still trim excess rows after scrolling.
@@ -2434,6 +2585,8 @@ window.__ModuleLoader__.load({
         syncVirtualRange(listEl.scrollTop, viewH, -1, true)
       }, [showEffortRow, syncVirtualRange, virtualLayout])
 
+      const activeEffortChoices = effortPane ? effortChoices : EMPTY_ARRAY
+
       // Index mounted row DOM elements when the rendered list changes; measure
       // actual fractional row/head heights at most once per mount (or resize).
       useLayoutEffect(() => {
@@ -2488,7 +2641,7 @@ window.__ModuleLoader__.load({
           }
         }
       }, [
-        effortChoices, effortPane, listed,
+        activeEffortChoices, effortPane, listed,
         metrics.headHeight, metrics.rowHeight,
         shouldVirtualize, virtualRange.start, virtualRange.end,
       ])
@@ -2510,7 +2663,7 @@ window.__ModuleLoader__.load({
         }
         applyHighlightDom()
       }, [
-        applyHighlightDom, current, effortChoices, effortPane, listed,
+        applyHighlightDom, current, activeEffortChoices, effortPane, listed,
         routableKnown, routableSet, shouldVirtualize, virtualRange.start, virtualRange.end,
       ])
 
@@ -2787,8 +2940,25 @@ window.__ModuleLoader__.load({
         })
       }
 
+      const renderSectionHead = (section, key) => {
+        const meta = catalogIndex.providerMetaById.get(section.id)
+        return h(SectionHead, {
+          key,
+          sectionId: section.id,
+          name: section.name,
+          unavailable: routableKnown && !routableSet.has(section.id),
+          image: iconMap.get(section.id),
+          builtin: providerBuiltins.get(section.id),
+          accentStyle: meta?.accentStyle,
+          initials: meta?.initials,
+          unavailableText,
+        })
+      }
+
+      const currentEffort = current?.reasoningEffort
       const effortRows = useMemo(() => {
-        const selected = effortChoices.findIndex(choice => choice.effort === current?.reasoningEffort)
+        if (effortChoices.length === 0) return EMPTY_ARRAY
+        const selected = effortChoices.findIndex(choice => choice.effort === currentEffort)
         const tabKey = focusedEffort ?? effortChoices[Math.max(0, selected)]?.key
         return effortChoices.map((choice, index) => h(EffortRow, {
           key: choice.key,
@@ -2800,14 +2970,14 @@ window.__ModuleLoader__.load({
           busy,
           onChoose: effortColumn ? chooseEffort : undefined,
         }))
-      }, [busy, chooseEffort, current, effortChoices, effortColumn, focusedEffort, inEfforts])
+      }, [busy, chooseEffort, currentEffort, effortChoices, effortColumn, focusedEffort, inEfforts])
 
       let resultNodes
       if (effortPane) {
         resultNodes = effortRows
       } else if (virtualLayout !== null) {
         const count = virtualLayout.count
-        const minWindow = Math.min(count, Math.ceil(DEFAULT_VIEWPORT_HEIGHT / (metrics.rowHeight + ROW_GAP)) + VIRTUAL_OVERSCAN)
+        const minWindow = Math.min(count, defaultVirtualEnd(metrics.rowHeight))
         let start = Math.min(virtualRange.start, Math.max(0, count - minWindow))
         let end = Math.min(count, Math.max(virtualRange.end, start + minWindow))
         if (!virtualLayout.grouped) {
@@ -2834,23 +3004,8 @@ window.__ModuleLoader__.load({
           const slice = []
           for (let k = start; k < end; k += 1) {
             const item = items[k]
-            if (item.kind === 'head') {
-              const section = item.section
-              const meta = catalogIndex.providerMetaById.get(section.id)
-              slice.push(h(SectionHead, {
-                key: `sec:${section.id}`,
-                sectionId: section.id,
-                name: section.name,
-                unavailable: routableKnown && !routableSet.has(section.id),
-                image: iconMap.get(section.id),
-                builtin: providerBuiltins.get(section.id),
-                accentStyle: meta?.accentStyle,
-                initials: meta?.initials,
-                unavailableText,
-              }))
-            } else {
-              slice.push(renderModelRow(item.row, item.index))
-            }
+            if (item.kind === 'head') slice.push(renderSectionHead(item.section, `sec:${item.section.id}`))
+            else slice.push(renderModelRow(item.row, item.index))
           }
           resultNodes = h('div', {
             className: 't3mp-virtual',
@@ -2858,22 +3013,10 @@ window.__ModuleLoader__.load({
           }, slice)
         }
       } else if (listed.grouped) {
-        resultNodes = listed.sections.map(section => {
-          const meta = catalogIndex.providerMetaById.get(section.id)
-          return h('div', { className: 't3mp-section', key: section.id },
-            h(SectionHead, {
-              sectionId: section.id,
-              name: section.name,
-              unavailable: routableKnown && !routableSet.has(section.id),
-              image: iconMap.get(section.id),
-              builtin: providerBuiltins.get(section.id),
-              accentStyle: meta?.accentStyle,
-              initials: meta?.initials,
-              unavailableText,
-            }),
-            section.items.map(item => renderModelRow(item.row, item.index)),
-          )
-        })
+        resultNodes = listed.sections.map(section => h('div', { className: 't3mp-section', key: section.id },
+          renderSectionHead(section),
+          section.items.map(item => renderModelRow(item.row, item.index)),
+        ))
       } else {
         resultNodes = listed.rows.map((row, index) => renderModelRow(row, index))
       }
@@ -2955,8 +3098,11 @@ window.__ModuleLoader__.load({
       const showLoadError = !effortPane && state.error !== null
         && (lastActionRef.current === 'load' || state.routable === null)
       const statusNodes = useMemo(() => {
+        const showSetup = compact && state.status === 'ready'
+        if (!effortPane && !showLoadError && state.failures.length === 0 && !showSetup) return EMPTY_ARRAY
         const nodes = []
-        const retry = h(Button, { size: 'sm', className: 't3mp-retry', onClick: reload }, t('action.retry'))
+        let retry = null
+        const getRetry = () => retry ??= h(Button, { size: 'sm', className: 't3mp-retry', onClick: reload }, t('action.retry'))
         if (effortPane) {
           nodes.push(h('div', { className: 't3mp-pane-head', key: 'pane-head' },
             h(Button, {
@@ -2970,7 +3116,7 @@ window.__ModuleLoader__.load({
           if (showLoadError) {
             nodes.push(h('div', { className: 't3mp-error', key: 'error' },
               h('span', { role: 'alert' }, t('error.load', { message: state.error })),
-              retry,
+              getRetry(),
             ))
           }
           for (const failure of state.failures) {
@@ -2978,18 +3124,18 @@ window.__ModuleLoader__.load({
               && !relatedProvider(failure.id, routableSet, catalogIndex, favSnap)) continue
             nodes.push(h('div', { className: 't3mp-warning', key: `failure:${failure.id}` },
               h('span', { role: 'status' }, t('warning.groupLoad', { name: failure.name, message: failure.message })),
-              retry,
+              getRetry(),
             ))
           }
-          if (compact && state.status === 'ready') {
+          if (showSetup) {
             nodes.unshift(h('div', { className: 't3mp-setup', key: 'setup' },
               h('strong', {}, t('empty.setup')),
               h('div', {}, t('empty.guide')),
-              nodes.length ? null : retry,
+              nodes.length ? null : getRetry(),
             ))
           }
         }
-        return nodes
+        return nodes.length ? nodes : EMPTY_ARRAY
       }, [backToModels, catalogIndex, compact, current?.provider, effortPane, favSnap, preventMouseDown,
         reload, routableSet, showLoadError, state.error, state.failures, state.status, t])
 
@@ -3024,7 +3170,7 @@ window.__ModuleLoader__.load({
         onKeyDown: onPanelKeyDown,
       },
         compact ? null : rail,
-        h('div', { className: rail === null ? 't3mp-main t3mp-main-full' : 't3mp-main' },
+        h('div', { className: 't3mp-main' },
           compact ? null : header,
           compact ? null : statusNodes,
           h('div', {
@@ -3052,7 +3198,11 @@ window.__ModuleLoader__.load({
             ref: effortListRef,
             className: 't3mp-list scrollable', role: 'menu', 'aria-label': effortContext,
             onFocus: event => setFocusedEffort(effortChoices[event.target.dataset.t3mpIndex]?.key ?? null),
-            onBlur: () => setFocusedEffort(null),
+            onBlur: event => {
+              if (!(event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget))) {
+                setFocusedEffort(null)
+              }
+            },
             onMouseDown: onListMouseDown,
           }, effortRows) : h('div', { className: 't3mp-effort-static', role: 'status' }, t('effort.fixed')),
         ) : null,
@@ -3157,12 +3307,12 @@ window.__ModuleLoader__.load({
         setToast(null)
         triggerRef.current?.focus()
         const hasFavs = favorites.getSnapshot().list.length > 0
-        setInitialPane(hasFavs ? FAVORITES_PANE : current?.provider)
+        setInitialPane(hasFavs ? FAVORITES_PANE : currentProvider ?? undefined)
         setOpen(true)
         lastActionRef.current = 'load'
         void routable.load()
         providerBrands.load()
-      }, [current, favorites, providerBrands, routable])
+      }, [currentProvider, favorites, providerBrands, routable])
 
       /** What the trigger click and the toggle chord both do. */
       const toggle = useCallback(() => {
@@ -3336,7 +3486,7 @@ window.__ModuleLoader__.load({
         ) : null,
         // Unlike a transient Toast, a failed selection stays readable until the next open.
         toast === null ? null : h('div', { key: toast.seq, className: 't3mp-toast', role: 'status' },
-          h(IconWarningOutlineRegular), toast.text),
+          TOAST_WARNING_ICON_EL, toast.text),
       )
     }
 
@@ -3424,7 +3574,6 @@ window.__ModuleLoader__.load({
 .t3mp-rail-icon { color: var(--dsw-alias-label-primary); }
 
 .t3mp-main, .t3mp-effort-column { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; overflow: hidden; background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 40%, transparent); }
-.t3mp-main-full { border-left: none; }
 .t3mp-rail + .t3mp-main { border-left: 1px solid var(--dsw-alias-border-l1); }
 
 .t3mp-panel :is(.t3mp-search-input, .t3mp-rail-button, .t3mp-row, .t3mp-star, .t3mp-retry) {
